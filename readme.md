@@ -2596,11 +2596,6 @@ Terminals that don't support changing the cursor shape ignore it.
 
 `useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to hide the cursor.
 
-```jsx
-const {setCursorPosition} = useCursor();
-setCursorPosition({x: stringWidth(prompt + text), y: 1});
-```
-
 ### useIsScreenReaderEnabled()
 
 A React hook that returns whether a screen reader is enabled.
