@@ -1,7 +1,13 @@
 import {type Boxes, type BoxStyle} from 'cli-boxes';
 import {type LiteralUnion} from 'type-fest';
 import {type ForegroundColorName} from 'ansi-styles'; // Note: We import directly from `ansi-styles` to avoid a bug in TypeScript.
-import Yoga, {type Node as YogaNode} from 'yoga-layout';
+import Yoga, {
+	type Node as YogaNode,
+	type Align,
+	type FlexDirection,
+	type Justify,
+	type Wrap,
+} from 'yoga-layout';
 
 export type Styles = {
 	/*
@@ -162,23 +168,14 @@ export type Styles = {
 	See [align-items](https://css-tricks.com/almanac/properties/a/align-items/).
 	*/
 	readonly alignItems?:
-		| 'flex-start'
-		| 'center'
-		| 'flex-end'
-		| 'stretch'
-		| 'baseline';
+		'flex-start' | 'center' | 'flex-end' | 'stretch' | 'baseline';
 
 	/**
 	It makes possible to override the align-items value for specific flex items.
 	See [align-self](https://css-tricks.com/almanac/properties/a/align-self/).
 	*/
 	readonly alignSelf?:
-		| 'flex-start'
-		| 'center'
-		| 'flex-end'
-		| 'auto'
-		| 'stretch'
-		| 'baseline';
+		'flex-start' | 'center' | 'flex-end' | 'auto' | 'stretch' | 'baseline';
 
 	/**
 	It defines the alignment along the cross axis when there are multiple lines of flex items (when using flex-wrap).
@@ -219,7 +216,7 @@ export type Styles = {
 	Sets a minimum width of the element.
 	Percentages aren't supported yet; see https://github.com/facebook/yoga/issues/872.
 	*/
-	readonly minWidth?: number | string;
+	readonly minWidth?: number;
 
 	/**
 	Sets a minimum height of the element in lines (rows). You can also set it as a percentage, which will calculate the minimum height based on the height of the parent element.
@@ -230,7 +227,7 @@ export type Styles = {
 	Sets a maximum width of the element.
 	Percentages aren't supported yet; see https://github.com/facebook/yoga/issues/872.
 	*/
-	readonly maxWidth?: number | string;
+	readonly maxWidth?: number;
 
 	/**
 	Sets a maximum height of the element in lines (rows). You can also set it as a percentage, which will calculate the maximum height based on the height of the parent element.
@@ -398,6 +395,24 @@ export type Styles = {
 	readonly overflowY?: 'visible' | 'hidden';
 
 	/**
+	Horizontal offset applied to the element's children, in columns. Children are shifted left by this amount. Combine with `overflow="hidden"` to build scrollable views.
+
+	Offsets are terminal cell coordinates, so fractional values are truncated toward zero and non-finite values are treated as `0`.
+
+	@default 0
+	*/
+	readonly contentOffsetX?: number;
+
+	/**
+	Vertical offset applied to the element's children, in rows. Children are shifted up by this amount. Combine with `overflow="hidden"` to build scrollable views.
+
+	Offsets are terminal cell coordinates, so fractional values are truncated toward zero and non-finite values are treated as `0`.
+
+	@default 0
+	*/
+	readonly contentOffsetY?: number;
+
+	/**
 	Background color for the element.
 
 	Accepts the same values as `color` in the `<Text>` component.
@@ -426,13 +441,14 @@ const applyPositionStyles = (node: YogaNode, style: Styles): void => {
 	}
 
 	for (const [property, edge] of positionEdges) {
-		if (!(property in style)) {
+		if (!Object.hasOwn(style, property)) {
 			continue;
 		}
 
 		const value = style[property];
 
 		if (typeof value === 'string') {
+			// eslint-disable-next-line unicorn/prefer-number-coercion -- Percentage strings like `'50%'` need `Number.parseFloat()`, because `Number('50%')` is `NaN`.
 			node.setPositionPercent(edge, Number.parseFloat(value));
 			continue;
 		}
@@ -447,27 +463,27 @@ const applyMarginStyles = (node: YogaNode, style: Styles): void => {
 	}
 
 	if ('marginX' in style) {
-		node.setMargin(Yoga.EDGE_HORIZONTAL, style.marginX ?? 0);
+		node.setMargin(Yoga.EDGE_HORIZONTAL, style.marginX);
 	}
 
 	if ('marginY' in style) {
-		node.setMargin(Yoga.EDGE_VERTICAL, style.marginY ?? 0);
+		node.setMargin(Yoga.EDGE_VERTICAL, style.marginY);
 	}
 
 	if ('marginLeft' in style) {
-		node.setMargin(Yoga.EDGE_START, style.marginLeft ?? 0);
+		node.setMargin(Yoga.EDGE_START, style.marginLeft);
 	}
 
 	if ('marginRight' in style) {
-		node.setMargin(Yoga.EDGE_END, style.marginRight ?? 0);
+		node.setMargin(Yoga.EDGE_END, style.marginRight);
 	}
 
 	if ('marginTop' in style) {
-		node.setMargin(Yoga.EDGE_TOP, style.marginTop ?? 0);
+		node.setMargin(Yoga.EDGE_TOP, style.marginTop);
 	}
 
 	if ('marginBottom' in style) {
-		node.setMargin(Yoga.EDGE_BOTTOM, style.marginBottom ?? 0);
+		node.setMargin(Yoga.EDGE_BOTTOM, style.marginBottom);
 	}
 };
 
@@ -477,29 +493,78 @@ const applyPaddingStyles = (node: YogaNode, style: Styles): void => {
 	}
 
 	if ('paddingX' in style) {
-		node.setPadding(Yoga.EDGE_HORIZONTAL, style.paddingX ?? 0);
+		node.setPadding(Yoga.EDGE_HORIZONTAL, style.paddingX);
 	}
 
 	if ('paddingY' in style) {
-		node.setPadding(Yoga.EDGE_VERTICAL, style.paddingY ?? 0);
+		node.setPadding(Yoga.EDGE_VERTICAL, style.paddingY);
 	}
 
 	if ('paddingLeft' in style) {
-		node.setPadding(Yoga.EDGE_LEFT, style.paddingLeft ?? 0);
+		node.setPadding(Yoga.EDGE_LEFT, style.paddingLeft);
 	}
 
 	if ('paddingRight' in style) {
-		node.setPadding(Yoga.EDGE_RIGHT, style.paddingRight ?? 0);
+		node.setPadding(Yoga.EDGE_RIGHT, style.paddingRight);
 	}
 
 	if ('paddingTop' in style) {
-		node.setPadding(Yoga.EDGE_TOP, style.paddingTop ?? 0);
+		node.setPadding(Yoga.EDGE_TOP, style.paddingTop);
 	}
 
 	if ('paddingBottom' in style) {
-		node.setPadding(Yoga.EDGE_BOTTOM, style.paddingBottom ?? 0);
+		node.setPadding(Yoga.EDGE_BOTTOM, style.paddingBottom);
 	}
 };
+
+const flexWrapValues = new Map<Styles['flexWrap'], Wrap>([
+	['nowrap', Yoga.WRAP_NO_WRAP],
+	['wrap', Yoga.WRAP_WRAP],
+	['wrap-reverse', Yoga.WRAP_WRAP_REVERSE],
+]);
+
+const flexDirectionValues = new Map<Styles['flexDirection'], FlexDirection>([
+	['row', Yoga.FLEX_DIRECTION_ROW],
+	['row-reverse', Yoga.FLEX_DIRECTION_ROW_REVERSE],
+	['column', Yoga.FLEX_DIRECTION_COLUMN],
+	['column-reverse', Yoga.FLEX_DIRECTION_COLUMN_REVERSE],
+]);
+
+const alignItemsValues = new Map<Styles['alignItems'], Align>([
+	['stretch', Yoga.ALIGN_STRETCH],
+	['flex-start', Yoga.ALIGN_FLEX_START],
+	['center', Yoga.ALIGN_CENTER],
+	['flex-end', Yoga.ALIGN_FLEX_END],
+	['baseline', Yoga.ALIGN_BASELINE],
+]);
+
+const alignSelfValues = new Map<Styles['alignSelf'], Align>([
+	['auto', Yoga.ALIGN_AUTO],
+	['flex-start', Yoga.ALIGN_FLEX_START],
+	['center', Yoga.ALIGN_CENTER],
+	['flex-end', Yoga.ALIGN_FLEX_END],
+	['stretch', Yoga.ALIGN_STRETCH],
+	['baseline', Yoga.ALIGN_BASELINE],
+]);
+
+const alignContentValues = new Map<Styles['alignContent'], Align>([
+	['flex-start', Yoga.ALIGN_FLEX_START],
+	['center', Yoga.ALIGN_CENTER],
+	['flex-end', Yoga.ALIGN_FLEX_END],
+	['space-between', Yoga.ALIGN_SPACE_BETWEEN],
+	['space-around', Yoga.ALIGN_SPACE_AROUND],
+	['space-evenly', Yoga.ALIGN_SPACE_EVENLY],
+	['stretch', Yoga.ALIGN_STRETCH],
+]);
+
+const justifyContentValues = new Map<Styles['justifyContent'], Justify>([
+	['flex-start', Yoga.JUSTIFY_FLEX_START],
+	['center', Yoga.JUSTIFY_CENTER],
+	['flex-end', Yoga.JUSTIFY_FLEX_END],
+	['space-between', Yoga.JUSTIFY_SPACE_BETWEEN],
+	['space-around', Yoga.JUSTIFY_SPACE_AROUND],
+	['space-evenly', Yoga.JUSTIFY_SPACE_EVENLY],
+]);
 
 const applyFlexStyles = (node: YogaNode, style: Styles): void => {
 	if ('flexGrow' in style) {
@@ -513,34 +578,18 @@ const applyFlexStyles = (node: YogaNode, style: Styles): void => {
 	}
 
 	if ('flexWrap' in style) {
-		if (style.flexWrap === 'nowrap') {
-			node.setFlexWrap(Yoga.WRAP_NO_WRAP);
-		}
+		const flexWrap = flexWrapValues.get(style.flexWrap);
 
-		if (style.flexWrap === 'wrap') {
-			node.setFlexWrap(Yoga.WRAP_WRAP);
-		}
-
-		if (style.flexWrap === 'wrap-reverse') {
-			node.setFlexWrap(Yoga.WRAP_WRAP_REVERSE);
+		if (flexWrap !== undefined) {
+			node.setFlexWrap(flexWrap);
 		}
 	}
 
 	if ('flexDirection' in style) {
-		if (style.flexDirection === 'row') {
-			node.setFlexDirection(Yoga.FLEX_DIRECTION_ROW);
-		}
+		const flexDirection = flexDirectionValues.get(style.flexDirection);
 
-		if (style.flexDirection === 'row-reverse') {
-			node.setFlexDirection(Yoga.FLEX_DIRECTION_ROW_REVERSE);
-		}
-
-		if (style.flexDirection === 'column') {
-			node.setFlexDirection(Yoga.FLEX_DIRECTION_COLUMN);
-		}
-
-		if (style.flexDirection === 'column-reverse') {
-			node.setFlexDirection(Yoga.FLEX_DIRECTION_COLUMN_REVERSE);
+		if (flexDirection !== undefined) {
+			node.setFlexDirection(flexDirection);
 		}
 	}
 
@@ -548,115 +597,60 @@ const applyFlexStyles = (node: YogaNode, style: Styles): void => {
 		if (typeof style.flexBasis === 'number') {
 			node.setFlexBasis(style.flexBasis);
 		} else if (typeof style.flexBasis === 'string') {
-			node.setFlexBasisPercent(Number.parseInt(style.flexBasis, 10));
+			// eslint-disable-next-line unicorn/prefer-number-coercion -- Percentage strings like `'50%'` need `Number.parseFloat()`, because `Number('50%')` is `NaN`.
+			node.setFlexBasisPercent(Number.parseFloat(style.flexBasis));
 		} else {
 			node.setFlexBasisAuto();
 		}
 	}
 
 	if ('alignItems' in style) {
-		if (style.alignItems === 'stretch' || !style.alignItems) {
-			node.setAlignItems(Yoga.ALIGN_STRETCH);
-		}
+		const alignItems =
+			// eslint-disable-next-line @typescript-eslint/strict-boolean-expressions -- JavaScript callers pass `null` or `false` (for example `condition && 'center'`), and any falsy value means the default.
+			style.alignItems
+				? alignItemsValues.get(style.alignItems)
+				: Yoga.ALIGN_STRETCH;
 
-		if (style.alignItems === 'flex-start') {
-			node.setAlignItems(Yoga.ALIGN_FLEX_START);
-		}
-
-		if (style.alignItems === 'center') {
-			node.setAlignItems(Yoga.ALIGN_CENTER);
-		}
-
-		if (style.alignItems === 'flex-end') {
-			node.setAlignItems(Yoga.ALIGN_FLEX_END);
-		}
-
-		if (style.alignItems === 'baseline') {
-			node.setAlignItems(Yoga.ALIGN_BASELINE);
+		if (alignItems !== undefined) {
+			node.setAlignItems(alignItems);
 		}
 	}
 
 	if ('alignSelf' in style) {
-		if (style.alignSelf === 'auto' || !style.alignSelf) {
-			node.setAlignSelf(Yoga.ALIGN_AUTO);
-		}
+		const alignSelf =
+			// eslint-disable-next-line @typescript-eslint/strict-boolean-expressions -- JavaScript callers pass `null` or `false` (for example `condition && 'center'`), and any falsy value means the default.
+			style.alignSelf ? alignSelfValues.get(style.alignSelf) : Yoga.ALIGN_AUTO;
 
-		if (style.alignSelf === 'flex-start') {
-			node.setAlignSelf(Yoga.ALIGN_FLEX_START);
-		}
-
-		if (style.alignSelf === 'center') {
-			node.setAlignSelf(Yoga.ALIGN_CENTER);
-		}
-
-		if (style.alignSelf === 'flex-end') {
-			node.setAlignSelf(Yoga.ALIGN_FLEX_END);
-		}
-
-		if (style.alignSelf === 'stretch') {
-			node.setAlignSelf(Yoga.ALIGN_STRETCH);
-		}
-
-		if (style.alignSelf === 'baseline') {
-			node.setAlignSelf(Yoga.ALIGN_BASELINE);
+		if (alignSelf !== undefined) {
+			node.setAlignSelf(alignSelf);
 		}
 	}
 
 	if ('alignContent' in style) {
 		// Keep wrapped lines top-packed by default; stretch can add surprising empty rows in fixed-height boxes.
-		if (style.alignContent === 'flex-start' || !style.alignContent) {
-			node.setAlignContent(Yoga.ALIGN_FLEX_START);
-		}
+		const alignContent =
+			// eslint-disable-next-line @typescript-eslint/strict-boolean-expressions -- JavaScript callers pass `null` or `false` (for example `condition && 'center'`), and any falsy value means the default.
+			style.alignContent
+				? alignContentValues.get(style.alignContent)
+				: Yoga.ALIGN_FLEX_START;
 
-		if (style.alignContent === 'center') {
-			node.setAlignContent(Yoga.ALIGN_CENTER);
-		}
-
-		if (style.alignContent === 'flex-end') {
-			node.setAlignContent(Yoga.ALIGN_FLEX_END);
-		}
-
-		if (style.alignContent === 'space-between') {
-			node.setAlignContent(Yoga.ALIGN_SPACE_BETWEEN);
-		}
-
-		if (style.alignContent === 'space-around') {
-			node.setAlignContent(Yoga.ALIGN_SPACE_AROUND);
-		}
-
-		if (style.alignContent === 'space-evenly') {
-			node.setAlignContent(Yoga.ALIGN_SPACE_EVENLY);
-		}
-
-		if (style.alignContent === 'stretch') {
-			node.setAlignContent(Yoga.ALIGN_STRETCH);
+		if (alignContent !== undefined) {
+			node.setAlignContent(alignContent);
 		}
 	}
 
-	if ('justifyContent' in style) {
-		if (style.justifyContent === 'flex-start' || !style.justifyContent) {
-			node.setJustifyContent(Yoga.JUSTIFY_FLEX_START);
-		}
+	if (!('justifyContent' in style)) {
+		return;
+	}
 
-		if (style.justifyContent === 'center') {
-			node.setJustifyContent(Yoga.JUSTIFY_CENTER);
-		}
+	const justifyContent =
+		// eslint-disable-next-line @typescript-eslint/strict-boolean-expressions -- JavaScript callers pass `null` or `false` (for example `condition && 'center'`), and any falsy value means the default.
+		style.justifyContent
+			? justifyContentValues.get(style.justifyContent)
+			: Yoga.JUSTIFY_FLEX_START;
 
-		if (style.justifyContent === 'flex-end') {
-			node.setJustifyContent(Yoga.JUSTIFY_FLEX_END);
-		}
-
-		if (style.justifyContent === 'space-between') {
-			node.setJustifyContent(Yoga.JUSTIFY_SPACE_BETWEEN);
-		}
-
-		if (style.justifyContent === 'space-around') {
-			node.setJustifyContent(Yoga.JUSTIFY_SPACE_AROUND);
-		}
-
-		if (style.justifyContent === 'space-evenly') {
-			node.setJustifyContent(Yoga.JUSTIFY_SPACE_EVENLY);
-		}
+	if (justifyContent !== undefined) {
+		node.setJustifyContent(justifyContent);
 	}
 };
 
@@ -665,7 +659,8 @@ const applyDimensionStyles = (node: YogaNode, style: Styles): void => {
 		if (typeof style.width === 'number') {
 			node.setWidth(style.width);
 		} else if (typeof style.width === 'string') {
-			node.setWidthPercent(Number.parseInt(style.width, 10));
+			// eslint-disable-next-line unicorn/prefer-number-coercion -- Percentage strings like `'50%'` need `Number.parseFloat()`, because `Number('50%')` is `NaN`.
+			node.setWidthPercent(Number.parseFloat(style.width));
 		} else {
 			node.setWidthAuto();
 		}
@@ -675,39 +670,34 @@ const applyDimensionStyles = (node: YogaNode, style: Styles): void => {
 		if (typeof style.height === 'number') {
 			node.setHeight(style.height);
 		} else if (typeof style.height === 'string') {
-			node.setHeightPercent(Number.parseInt(style.height, 10));
+			// eslint-disable-next-line unicorn/prefer-number-coercion -- Percentage strings like `'50%'` need `Number.parseFloat()`, because `Number('50%')` is `NaN`.
+			node.setHeightPercent(Number.parseFloat(style.height));
 		} else {
 			node.setHeightAuto();
 		}
 	}
 
 	if ('minWidth' in style) {
-		if (typeof style.minWidth === 'string') {
-			node.setMinWidthPercent(Number.parseInt(style.minWidth, 10));
-		} else {
-			node.setMinWidth(style.minWidth ?? 0);
-		}
+		node.setMinWidth(style.minWidth ?? 0);
 	}
 
 	if ('minHeight' in style) {
 		if (typeof style.minHeight === 'string') {
-			node.setMinHeightPercent(Number.parseInt(style.minHeight, 10));
+			// eslint-disable-next-line unicorn/prefer-number-coercion -- Percentage strings like `'50%'` need `Number.parseFloat()`, because `Number('50%')` is `NaN`.
+			node.setMinHeightPercent(Number.parseFloat(style.minHeight));
 		} else {
 			node.setMinHeight(style.minHeight ?? 0);
 		}
 	}
 
 	if ('maxWidth' in style) {
-		if (typeof style.maxWidth === 'string') {
-			node.setMaxWidthPercent(Number.parseInt(style.maxWidth, 10));
-		} else {
-			node.setMaxWidth(style.maxWidth);
-		}
+		node.setMaxWidth(style.maxWidth);
 	}
 
 	if ('maxHeight' in style) {
 		if (typeof style.maxHeight === 'string') {
-			node.setMaxHeightPercent(Number.parseInt(style.maxHeight, 10));
+			// eslint-disable-next-line unicorn/prefer-number-coercion -- Percentage strings like `'50%'` need `Number.parseFloat()`, because `Number('50%')` is `NaN`.
+			node.setMaxHeightPercent(Number.parseFloat(style.maxHeight));
 		} else {
 			node.setMaxHeight(style.maxHeight);
 		}
@@ -721,7 +711,7 @@ const applyDimensionStyles = (node: YogaNode, style: Styles): void => {
 const applyDisplayStyles = (node: YogaNode, style: Styles): void => {
 	if ('display' in style) {
 		node.setDisplay(
-			style.display === 'flex' ? Yoga.DISPLAY_FLEX : Yoga.DISPLAY_NONE,
+			style.display === 'none' ? Yoga.DISPLAY_NONE : Yoga.DISPLAY_FLEX,
 		);
 	}
 };
@@ -742,7 +732,8 @@ const applyBorderStyles = (
 		return;
 	}
 
-	const borderWidth = currentStyle.borderStyle ? 1 : 0;
+	const hasBorder = Boolean(currentStyle.borderStyle);
+	const borderWidth = hasBorder ? 1 : 0;
 
 	node.setBorder(
 		Yoga.EDGE_TOP,
@@ -768,11 +759,11 @@ const applyGapStyles = (node: YogaNode, style: Styles): void => {
 	}
 
 	if ('columnGap' in style) {
-		node.setGap(Yoga.GUTTER_COLUMN, style.columnGap ?? 0);
+		node.setGap(Yoga.GUTTER_COLUMN, style.columnGap);
 	}
 
 	if ('rowGap' in style) {
-		node.setGap(Yoga.GUTTER_ROW, style.rowGap ?? 0);
+		node.setGap(Yoga.GUTTER_ROW, style.rowGap);
 	}
 };
 

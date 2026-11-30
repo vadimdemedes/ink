@@ -136,7 +136,7 @@ type Options = {
 
 /**
 A React hook that returns `void` and handles user input.
-It's a more convenient alternative to using `StdinContext` and listening for `data` events. The callback you pass to `useInput` is called for each character when the user enters any input. However, if the user pastes text and it's more than one character, the callback will be called only once, and the whole string will be passed as `input`.
+It's a more convenient alternative to using `StdinContext` and listening for `data` events. The callback you pass to `useInput` is called for each character when the user enters any input. However, if the user pastes text and it's more than one character, the callback will be called only once, and the whole string will be passed as `input`. A paste that contains only control characters, such as line breaks or tabs, can't be told apart from key presses, so the callback is called once for each character.
 
 ```
 import {useInput} from 'ink';
@@ -205,21 +205,13 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 		if (keypress.isKittyProtocol) {
 			// Use text-as-codepoints field for printable keys (needed when
 			// reportAllKeysAsEscapeCodes flag is enabled), suppress non-printable
-			if (keypress.isPrintable) {
-				input = keypress.text ?? keypress.name;
-			} else if (keypress.ctrl && keypress.name.length === 1) {
-				// Ctrl+letter via codepoint 1-26 form: not printable text, but
-				// the letter name must flow through so handlers (e.g. exitOnCtrlC
-				// checking `input === 'c' && key.ctrl`) still work.
-				input = keypress.name;
-			} else {
-				input = '';
-			}
+			// Functional and modifier keys do not produce text input.
+			input = keypress.isPrintable ? (keypress.text ?? keypress.name) : '';
 		} else if (keypress.ctrl) {
 			// Keypress.name is guaranteed non-undefined by parseKeypress,
 			// but guard defensively since a TypeError here would crash the
 			// entire Ink app (see https://github.com/vadimdemedes/ink/issues/901).
-			input = keypress.name ?? '';
+			input = keypress.name === 'space' ? ' ' : (keypress.name ?? '');
 		} else {
 			input = keypress.sequence;
 		}
@@ -233,16 +225,25 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 
 		// Strip escape prefix from broken/incomplete sequences that
 		// parseKeypress did not fully resolve (e.g. a flushed "\u001B[").
-		if (input.startsWith('\u001B')) {
+		if (input.startsWith('\u{1B}')) {
 			input = input.slice(1);
 		}
 
-		if (input.length === 1 && /[A-Z]/.test(input)) {
+		if (
+			!keypress.isKittyProtocol &&
+			input.length === 1 &&
+			/[A-Z]/.test(input)
+		) {
 			key.shift = true;
 		}
 
 		// If app is supposed to exit on Ctrl+C, skip input listeners.
-		if (input === 'c' && key.ctrl && internal_exitOnCtrlC) {
+		if (
+			internal_exitOnCtrlC &&
+			keypress.name === 'c' &&
+			key.ctrl &&
+			keypress.eventType !== 'release'
+		) {
 			return;
 		}
 

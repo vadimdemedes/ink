@@ -3,21 +3,25 @@ import React from 'react';
 import stripAnsi from 'strip-ansi';
 import {render, Text, Box} from '../../src/index.js';
 
-const textDecoder = new TextDecoder();
-
 function SubprocessOutput() {
 	const [output, setOutput] = React.useState('');
 
 	React.useEffect(() => {
-		const subProcess = childProcess.spawn('npm', [
+		const subprocess = childProcess.spawn('npm', [
 			'run',
 			'example',
 			'examples/jest',
 		]);
 
-		subProcess.stdout.on('data', (newOutput: Uint8Array) => {
-			const lines = stripAnsi(textDecoder.decode(newOutput)).split('\n');
-			setOutput(lines.slice(-5).join('\n'));
+		subprocess.on('error', error => {
+			setOutput(error.message);
+		});
+
+		subprocess.stdout.setEncoding('utf8');
+		subprocess.stdout.on('data', (newOutput: string) => {
+			setOutput(previousOutput =>
+				(previousOutput + newOutput).split('\n').slice(-5).join('\n'),
+			);
 		});
 	}, [setOutput]);
 
@@ -25,7 +29,7 @@ function SubprocessOutput() {
 		<Box flexDirection="column" padding={1}>
 			<Text>Command output:</Text>
 			<Box marginTop={1}>
-				<Text>{output}</Text>
+				<Text>{stripAnsi(output)}</Text>
 			</Box>
 		</Box>
 	);

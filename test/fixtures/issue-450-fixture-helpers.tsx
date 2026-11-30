@@ -8,19 +8,24 @@ type RerenderFixtureOptions = {
 	readonly includeStaticLine?: boolean;
 	readonly rowsFallback?: number;
 	readonly heightForFrame: (rows: number, frameCount: number) => number;
+	readonly labelForFrame?: (frameCount: number) => string;
 };
+
+const defaultLabelForFrame = (frameCount: number) => `frame ${frameCount}`;
 
 function Issue450RerenderFixtureComponent({
 	completionMarker,
 	frameLimit,
 	includeStaticLine,
 	heightForFrame,
+	labelForFrame,
 	rows,
 }: {
 	readonly completionMarker?: string;
 	readonly frameLimit: number;
 	readonly includeStaticLine: boolean;
 	readonly heightForFrame: (rows: number, frameCount: number) => number;
+	readonly labelForFrame: (frameCount: number) => string;
 	readonly rows: number;
 }) {
 	const {exit} = useApp();
@@ -30,7 +35,7 @@ function Issue450RerenderFixtureComponent({
 	useEffect(() => {
 		if (frameCount >= frameLimit) {
 			const timer = setTimeout(() => {
-				if (completionMarker) {
+				if (completionMarker !== undefined && completionMarker !== '') {
 					process.stdout.write(completionMarker);
 				}
 
@@ -61,7 +66,7 @@ function Issue450RerenderFixtureComponent({
 			<Box height={targetHeight} flexDirection="column">
 				<Text>#450 top</Text>
 				<Box flexGrow={1}>
-					<Text>{`frame ${frameCount}`}</Text>
+					<Text>{labelForFrame(frameCount)}</Text>
 				</Box>
 				<Text>#450 bottom</Text>
 			</Box>
@@ -75,8 +80,13 @@ export const runIssue450RerenderFixture = ({
 	includeStaticLine = false,
 	rowsFallback = 6,
 	heightForFrame,
+	labelForFrame = defaultLabelForFrame,
 }: RerenderFixtureOptions): void => {
-	const rows = Number(process.argv[2]) || rowsFallback;
+	const rowsArgument = Number(process.argv[2]);
+	const rows =
+		rowsArgument === 0 || Number.isNaN(rowsArgument)
+			? rowsFallback
+			: rowsArgument;
 	process.stdout.rows = rows;
 
 	render(
@@ -85,6 +95,7 @@ export const runIssue450RerenderFixture = ({
 			frameLimit={frameLimit}
 			includeStaticLine={includeStaticLine}
 			heightForFrame={heightForFrame}
+			labelForFrame={labelForFrame}
 			rows={rows}
 		/>,
 	);
@@ -135,7 +146,11 @@ export const runIssue450InitialFixture = ({
 	lineCount,
 	linePrefix,
 }: InitialFixtureOptions): void => {
-	const rows = Number(process.argv[2]) || rowsFallback;
+	const rowsArgument = Number(process.argv[2]);
+	const rows =
+		rowsArgument === 0 || Number.isNaN(rowsArgument)
+			? rowsFallback
+			: rowsArgument;
 	process.stdout.rows = rows;
 
 	render(

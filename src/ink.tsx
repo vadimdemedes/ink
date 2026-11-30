@@ -1,6 +1,7 @@
 import process from 'node:process';
 import React, {type ReactNode} from 'react';
-import {throttle, type DebouncedFunc} from 'es-toolkit/compat';
+import throttle from 'es-toolkit/compat/throttle';
+import type {DebouncedFunc} from 'es-toolkit/compat';
 import ansiEscapes from 'ansi-escapes';
 import isInCi from 'is-in-ci';
 import autoBind from 'auto-bind';
@@ -11,10 +12,14 @@ import {type FiberRoot} from 'react-reconciler';
 import Yoga from 'yoga-layout';
 import wrapAnsi from 'wrap-ansi';
 import {getWindowSize} from './utils.js';
-import reconciler from './reconciler.js';
-import render from './renderer.js';
+import reconciler, {connectToDevTools} from './reconciler.js';
+import render, {renderStaticOutput} from './renderer.js';
 import * as dom from './dom.js';
-import {hideCursorEscape, showCursorEscape} from './cursor-helpers.js';
+import {
+	buildEraseFromCursor,
+	hideCursorEscape,
+	showCursorEscape,
+} from './cursor-helpers.js';
 import logUpdate, {
 	type LogUpdate,
 	type CursorPosition,
@@ -23,102 +28,25 @@ import logUpdate, {
 import {bsu, esu, shouldSynchronize} from './write-synchronized.js';
 import instances from './instances.js';
 import App from './components/App.js';
+import RootNodeContext from './components/RootNodeContext.js';
 import {type TerminalSuspension} from './components/AppContext.js';
-import {accessibilityContext as AccessibilityContext} from './components/AccessibilityContext.js';
+import {AccessibilityContext} from './components/AccessibilityContext.js';
 import {
 	type KittyKeyboardOptions,
 	type KittyFlagName,
 	resolveFlags,
 } from './kitty-keyboard.js';
+import {isTty, type OutputStream} from './stream.js';
 
 const noop = () => {};
-const textEncoder = new TextEncoder();
+
+// Captured at load, so a fake clock installed later does not hold back a paint.
+const scheduleMicrotask = queueMicrotask;
 
 const yieldImmediate = async () =>
 	new Promise<void>(resolve => {
 		setImmediate(resolve);
 	});
-
-const kittyQueryEscapeByte = 0x1b;
-const kittyQueryOpenBracketByte = 0x5b;
-const kittyQueryQuestionMarkByte = 0x3f;
-const kittyQueryLetterByte = 0x75;
-const zeroByte = 0x30;
-const nineByte = 0x39;
-
-type KittyQueryResponseMatch =
-	| {state: 'complete'; endIndex: number}
-	| {state: 'partial'};
-
-const isDigitByte = (byte: number): boolean =>
-	byte >= zeroByte && byte <= nineByte;
-
-const matchKittyQueryResponse = (
-	buffer: number[],
-	startIndex: number,
-): KittyQueryResponseMatch | undefined => {
-	if (
-		buffer[startIndex] !== kittyQueryEscapeByte ||
-		buffer[startIndex + 1] !== kittyQueryOpenBracketByte ||
-		buffer[startIndex + 2] !== kittyQueryQuestionMarkByte
-	) {
-		return undefined;
-	}
-
-	let index = startIndex + 3;
-	const digitsStartIndex = index;
-	while (index < buffer.length && isDigitByte(buffer[index]!)) {
-		index++;
-	}
-
-	if (index === digitsStartIndex) {
-		return undefined;
-	}
-
-	if (index === buffer.length) {
-		return {state: 'partial'};
-	}
-
-	if (buffer[index] === kittyQueryLetterByte) {
-		return {state: 'complete', endIndex: index};
-	}
-
-	return undefined;
-};
-
-const hasCompleteKittyQueryResponse = (buffer: number[]): boolean => {
-	for (let index = 0; index < buffer.length; index++) {
-		const match = matchKittyQueryResponse(buffer, index);
-		if (match?.state === 'complete') {
-			return true;
-		}
-	}
-
-	return false;
-};
-
-const stripKittyQueryResponsesAndTrailingPartial = (
-	buffer: number[],
-): number[] => {
-	const keptBytes: number[] = [];
-	let index = 0;
-	while (index < buffer.length) {
-		const match = matchKittyQueryResponse(buffer, index);
-		if (match?.state === 'complete') {
-			index = match.endIndex + 1;
-			continue;
-		}
-
-		if (match?.state === 'partial') {
-			break;
-		}
-
-		keptBytes.push(buffer[index]!);
-		index++;
-	}
-
-	return keptBytes;
-};
 
 // Windows consoles scroll the buffer when the bottom-right cell is written,
 // unlike xterm-like terminals which defer the wrap. That extra scroll
@@ -127,34 +55,71 @@ const stripKittyQueryResponsesAndTrailingPartial = (
 // pre-7.0 behavior of fully clearing between fullscreen frames there.
 const isWindowsConsole = process.platform === 'win32';
 
+// Full-clear path (see `shouldClearTerminalForFrame`). It must clear only
+// what is visible: `ansiEscapes.clearTerminal` emits CSI 3J, which erases the
+// terminal's scrollback, and both it and `ansiEscapes.clearViewport` emit
+// CSI 2J, which VS Code and Windows Terminal handle by pushing the viewport
+// into scrollback first (#935). Exported so tests assert against the real
+// sequence rather than a copy.
+export const homeAndEraseDown =
+	ansiEscapes.cursorTo(0, 0) + ansiEscapes.eraseDown;
+
+// Terminals keep the cursor position when they switch buffers, so without the home the first frame draws from wherever the shell prompt was. Exported so tests assert against the real sequence.
+export const enterAlternativeScreenAtHome =
+	ansiEscapes.enterAlternativeScreen + ansiEscapes.cursorTo(0, 0);
+
+// A frame taller than the alternate screen it was drawn into lost its top rows, and with no scrollback a terminal that gains rows cannot bring them back, so the frame stays cut off until it is drawn again. On the primary screen the terminal restores them from scrollback, and drawing the frame again there could erase a line above it or push another copy of its top rows into scrollback.
+const wasFrameCutOff = ({
+	isAlternateScreen,
+	previousOutputHeight,
+	previousViewportRows,
+}: {
+	isAlternateScreen: boolean;
+	previousOutputHeight: number;
+	previousViewportRows: number;
+}): boolean => isAlternateScreen && previousOutputHeight > previousViewportRows;
+
 const shouldClearTerminalForFrame = ({
-	isTty,
+	isStdoutTty,
+	isAlternateScreen,
 	viewportRows,
+	previousViewportRows,
 	previousOutputHeight,
 	nextOutputHeight,
+	isCursorShown,
 	isUnmounting,
 }: {
-	isTty: boolean;
+	isStdoutTty: boolean;
+	isAlternateScreen: boolean;
 	viewportRows: number;
+	previousViewportRows: number;
 	previousOutputHeight: number;
 	nextOutputHeight: number;
+	isCursorShown: boolean;
 	isUnmounting: boolean;
 }): boolean => {
-	if (!isTty) {
+	if (!isStdoutTty) {
 		return false;
 	}
 
-	const hadPreviousFrame = previousOutputHeight > 0;
 	const wasFullscreen = previousOutputHeight >= viewportRows;
-	const wasOverflowing = previousOutputHeight > viewportRows;
-	const isOverflowing = nextOutputHeight > viewportRows;
 	const isFullscreen = nextOutputHeight >= viewportRows;
-	const isLeavingFullscreen = wasFullscreen && nextOutputHeight < viewportRows;
-	const shouldClearOnUnmount = isUnmounting && wasFullscreen;
 
 	if (isWindowsConsole && (wasFullscreen || isFullscreen)) {
 		return true;
 	}
+
+	const hadPreviousFrame = previousOutputHeight > 0;
+	const wasCutOff = wasFrameCutOff({
+		isAlternateScreen,
+		previousOutputHeight,
+		previousViewportRows,
+	});
+	const wasOverflowing = previousOutputHeight > viewportRows || wasCutOff;
+	const isOverflowing = nextOutputHeight > viewportRows;
+	const isLeavingFullscreen = wasFullscreen && nextOutputHeight < viewportRows;
+	const isViewportShrinking = viewportRows < previousViewportRows;
+	const shouldClearOnUnmount = isUnmounting && wasFullscreen;
 
 	return (
 		// Overflowing frames still need full clear fallback.
@@ -162,36 +127,24 @@ const shouldClearTerminalForFrame = ({
 		(isOverflowing && hadPreviousFrame) ||
 		// Clear when shrinking from fullscreen to non-fullscreen output.
 		isLeavingFullscreen ||
+		// A terminal that loses rows scrolls only as far as it must to keep the cursor on screen, so the frame is cut only when it fills the new viewport. Then the cursor-relative diff no longer lines up with what is on screen. A useCursor() position leaves the cursor inside the frame, so the terminal drops the frame rows below it first, even when the frame still fits. `resized` repaints that case itself, but a frame committed before the resize event gets here first.
+		(isViewportShrinking && (wasFullscreen || isCursorShown)) ||
 		// Preserve legacy unmount behavior for fullscreen frames: final teardown
 		// render should clear once to avoid leaving a scrolled viewport state.
 		shouldClearOnUnmount
 	);
 };
 
-const isErrorInput = (value: unknown): value is Error => {
-	return (
-		value instanceof Error ||
-		Object.prototype.toString.call(value) === '[object Error]'
-	);
-};
+const isErrorInput = (value: unknown): value is Error =>
+	value instanceof Error ||
+	Object.prototype.toString.call(value) === '[object Error]';
 
-type MaybeWritableStream = NodeJS.WriteStream & {
-	writable?: boolean;
-	writableEnded?: boolean;
-	destroyed?: boolean;
-	writableLength?: number;
-	_writableState?: unknown;
-};
-
-const getWritableStreamState = (stdout: MaybeWritableStream) => {
+const getWritableStreamState = (stdout: OutputStream) => {
 	const canWriteToStdout =
 		!stdout.destroyed && !stdout.writableEnded && (stdout.writable ?? true);
-	const hasWritableState =
-		stdout._writableState !== undefined || stdout.writableLength !== undefined;
 
 	return {
 		canWriteToStdout,
-		hasWritableState,
 	};
 };
 
@@ -200,7 +153,8 @@ const settleThrottle = (
 	canWriteToStdout: boolean,
 ): void => {
 	if (
-		!throttled ||
+		throttled === undefined ||
+		throttled === null ||
 		typeof (throttled as {flush?: unknown}).flush !== 'function'
 	) {
 		return;
@@ -218,6 +172,28 @@ const settleThrottle = (
 	}
 };
 
+// Mounted instances share one `exit` listener, added with the first and removed with the last, so that many instances do not add up to a `MaxListenersExceededWarning`.
+const mountedInstances = new Set<Ink>();
+
+const unmountMountedInstances = (code: number): void => {
+	// Iterate over a copy, so an instance that is rendered while these unmount is left alone, as it was when every instance had its own listener.
+	for (const instance of new Set(mountedInstances)) {
+		instance.unmount(code);
+	}
+};
+
+// Instances with a pending `waitUntilExit()` share one `beforeExit` listener for the same reason, added when the first starts waiting and removed when the last unmounts.
+const instancesAwaitingExit = new Map<Ink, boolean>();
+
+const unmountInstancesAwaitingExit = (): void => {
+	// An instance that started waiting in this tick is left for the next `beforeExit`. During an emit that is one that started waiting in an earlier `beforeExit` listener, which is left alone as it was when every instance had its own listener.
+	for (const [instance, wasWaitingBeforeThisTick] of instancesAwaitingExit) {
+		if (wasWaitingBeforeThisTick) {
+			instance.unmount();
+		}
+	}
+};
+
 /**
 Performance metrics for a render operation.
 */
@@ -229,9 +205,9 @@ export type RenderMetrics = {
 };
 
 export type Options = {
-	stdout: NodeJS.WriteStream;
-	stdin: NodeJS.ReadStream;
-	stderr: NodeJS.WriteStream;
+	stdout: OutputStream;
+	stdin: NodeJS.ReadableStream;
+	stderr: OutputStream;
 	debug: boolean;
 	exitOnCtrlC: boolean;
 	patchConsole: boolean;
@@ -268,7 +244,7 @@ export type Options = {
 
 	Note: Reusing the same stdout across multiple `render()` calls without unmounting is unsupported. Call `unmount()` first if you need to change this option or create a fresh instance.
 
-	@default true (false if in CI or `stdout.isTTY` is falsy)
+	Default: `true` (`false` if in CI or `stdout.isTTY` is falsy)
 
 	@see {@link RenderOptions.interactive}
 	*/
@@ -293,20 +269,15 @@ export type Options = {
 };
 
 export default class Ink {
-	/**
-	Whether this instance is using concurrent rendering mode.
-	*/
-	readonly isConcurrent: boolean;
-
 	private readonly options: Options;
 	private readonly log: LogUpdate;
 	private cursorPosition: CursorPosition | undefined;
-	private cursorShape: CursorShape | undefined;
 	private readonly throttledLog:
-		| LogUpdate
-		| DebouncedFunc<(output: string) => void>;
+		LogUpdate | DebouncedFunc<(output: string) => void>;
 
 	private readonly isScreenReaderEnabled: boolean;
+	// Created once so `rerender()` does not hand every `Box`, `Text` and `Transform` a new context value.
+	private readonly accessibilityContextValue: {isScreenReaderEnabled: boolean};
 	private readonly interactive: boolean;
 	private readonly renderThrottleMs: number;
 	private alternateScreen: boolean;
@@ -318,178 +289,62 @@ export default class Ink {
 	private lastOutputToRender: string;
 	private lastOutputHeight: number;
 	private lastTerminalWidth: number;
+	private lastTerminalHeight: number;
 	private readonly container: FiberRoot;
 	private readonly rootNode: dom.DOMElement;
-	// This variable is used only in debug mode to store full static output
-	// so that it's rerendered every time, not just new static parts, like in non-debug mode
+	// Accumulated <Static> output. Only kept in debug mode, where every frame rewrites it, and on the alternate screen, where it has to be replayed on full clears because there is no scrollback to keep it in.
 	private fullStaticOutput: string;
+	// Whether any <Static> output has been written. The final unmount render is skipped once it has, since rendering again would duplicate <Static> children on exit (#397).
+	private hasRenderedStaticOutput: boolean;
 	private readonly exitPromise!: Promise<unknown>;
 	private exitResult: unknown;
-	private beforeExitHandler?: () => void;
 	private restoreConsole?: () => void;
 	private readonly unsubscribeResize?: () => void;
 	private readonly throttledOnRender?: DebouncedFunc<() => void>;
 	private hasPendingThrottledRender = false;
+	// Set when a commit asked for a paint that has not run yet. The paint waits until React has flushed the updates scheduled by that commit's layout effects, so the frame from before those updates is never written. It renders whatever the tree holds by then.
+	private deferredRender?: 'throttled' | 'immediate';
+	// Set while a frame is being written.
+	private isPainting = false;
 	private kittyProtocolEnabled = false;
+	// The flags to push whenever raw mode is on: set up front in `enabled` mode and by a positive detection in `auto` mode.
 	private kittyFlags: KittyFlagName[] | undefined;
-	private cancelKittyDetection?: () => void;
-	private nextRenderCommit?: {promise: Promise<void>; resolve: () => void};
+	private pendingKittyFlags: KittyFlagName[] | undefined;
+	private finishKittyDetection?: (isSupported: boolean) => void;
+	private nextRenderCommit?: PromiseWithResolvers<void>;
 	// Set while suspendTerminal() has handed the terminal to a child process.
 	private isSuspended = false;
+	// <Static> output collected at commit time and written with the next paint. While suspended, that paint is the redraw on resume.
+	private pendingStaticOutput = '';
+	// Time spent collecting `pendingStaticOutput`, reported with the frame that writes it.
+	private pendingStaticRenderTime = 0;
+	// Set for the redraw that ends a suspension.
+	private isResumeRedraw = false;
 	// Input pause/resume hooks registered by the App component, which owns raw
 	// mode and bracketed paste state.
 	private pauseInput?: () => void;
 	private resumeInput?: () => void;
 
-	constructor(options: Options) {
-		autoBind(this);
-
-		this.options = options;
-		this.rootNode = dom.createNode('ink-root');
-		this.rootNode.onComputeLayout = this.calculateLayout;
-
-		this.isScreenReaderEnabled =
-			options.isScreenReaderEnabled ??
-			process.env['INK_SCREEN_READER'] === 'true';
-
-		// CI detection takes precedence: even a TTY stdout in CI defaults to non-interactive.
-		// Using Boolean(isTTY) (rather than an 'in' guard) correctly handles piped streams
-		// where the property is absent (e.g. `node app.js | cat`).
-		this.interactive = this.resolveInteractiveOption(options.interactive);
-
-		this.alternateScreen = false;
-
-		const unthrottled = options.debug || this.isScreenReaderEnabled;
-		const maxFps = options.maxFps ?? 30;
-		// Treat non-positive maxFps as an internal fallback case, not a supported
-		// "disable throttling" mode. Keep animation scheduling on a normal cadence
-		// so future changes don't accidentally reintroduce zero-delay loops.
-		const renderThrottleMs =
-			maxFps > 0 ? Math.max(1, Math.ceil(1000 / maxFps)) : 0;
-		this.renderThrottleMs = unthrottled ? 0 : renderThrottleMs;
-
-		if (unthrottled) {
-			this.rootNode.onRender = this.onRender;
-			this.throttledOnRender = undefined;
-		} else {
-			const throttled = throttle(this.onRender, renderThrottleMs, {
-				leading: true,
-				trailing: true,
-			});
-			this.rootNode.onRender = () => {
-				this.hasPendingThrottledRender = true;
-				throttled();
-			};
-
-			this.throttledOnRender = throttled;
-		}
-
-		this.rootNode.onImmediateRender = this.onRender;
-		this.rootNode.onStaticChange = this.handleStaticChange;
-		this.log = logUpdate.create(options.stdout, {
-			incremental: options.incrementalRendering,
-		});
-		this.cursorPosition = undefined;
-		this.cursorShape = undefined;
-		this.throttledLog = unthrottled
-			? this.log
-			: throttle(
-					(output: string) => {
-						const shouldWrite = this.log.willRender(output);
-						const sync = this.shouldSync();
-						if (sync && shouldWrite) {
-							this.options.stdout.write(bsu);
-						}
-
-						this.log(output);
-
-						if (sync && shouldWrite) {
-							this.options.stdout.write(esu);
-						}
-					},
-					undefined,
-					{
-						leading: true,
-						trailing: true,
-					},
-				);
-
-		// Ignore last render after unmounting a tree to prevent empty output before exit
-		this.isUnmounted = false;
-		this.isUnmounting = false;
-
-		// Store concurrent mode setting
-		this.isConcurrent = options.concurrent ?? false;
-
-		// Store last output to only rerender when needed
-		this.lastOutput = '';
-		this.lastOutputToRender = '';
-		this.lastOutputHeight = 0;
-		this.lastTerminalWidth = getWindowSize(this.options.stdout).columns;
-
-		// This variable is used only in debug mode to store full static output
-		// so that it's rerendered every time, not just new static parts, like in non-debug mode
-		this.fullStaticOutput = '';
-
-		// Use ConcurrentRoot for concurrent mode, LegacyRoot for legacy mode
-		const rootTag = options.concurrent ? ConcurrentRoot : LegacyRoot;
-
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-		this.container = reconciler.createContainer(
-			this.rootNode,
-			rootTag,
-			null,
-			false,
-			null,
-			'id',
-			() => {},
-			() => {},
-			() => {},
-			() => {},
-		);
-
-		// Unmount when process exits
-		this.unsubscribeExit = signalExit(this.unmount, {alwaysLast: false});
-
-		this.setAlternateScreen(Boolean(options.alternateScreen));
-
-		if (process.env['DEV'] === 'true') {
-			// @ts-expect-error outdated types
-			reconciler.injectIntoDevTools();
-		}
-
-		if (options.patchConsole) {
-			this.patchConsole();
-		}
-
-		if (this.interactive) {
-			options.stdout.on('resize', this.resized);
-
-			this.unsubscribeResize = () => {
-				options.stdout.off('resize', this.resized);
-			};
-		}
-
-		this.initKittyKeyboard();
-
-		this.exitPromise = new Promise((resolve, reject) => {
-			this.resolveExitPromise = resolve;
-			this.rejectExitPromise = reject;
-		});
-		// Prevent global unhandled-rejection crashes when app code exits with an
-		// error but consumers never call waitUntilExit().
-
-		void this.exitPromise.catch(noop);
-	}
+	/**
+	Whether this instance is using concurrent rendering mode.
+	*/
+	readonly isConcurrent: boolean;
 
 	resized = () => {
-		const currentWidth = getWindowSize(this.options.stdout).columns;
+		const {columns: currentWidth, rows: currentHeight} = getWindowSize(
+			this.options.stdout,
+		);
 
-		if (currentWidth < this.lastTerminalWidth) {
-			// We clear the screen when decreasing terminal width to prevent duplicate overlapping re-renders.
+		// We clear the screen when decreasing terminal width to prevent duplicate overlapping re-renders. Decreasing the height with a cursor shown also drops the frame rows below the cursor, so erase what is left and render the frame again.
+		if (
+			currentWidth < this.lastTerminalWidth ||
+			(currentHeight < this.lastTerminalHeight &&
+				this.log.getCursorPosition() !== undefined)
+		) {
 			this.log.clear();
 			this.lastOutput = '';
 			this.lastOutputToRender = '';
+			this.lastOutputHeight = 0;
 		}
 
 		this.calculateLayout();
@@ -497,11 +352,13 @@ export default class Ink {
 		this.onRender();
 
 		this.lastTerminalWidth = currentWidth;
+		this.lastTerminalHeight = currentHeight;
 	};
 
 	resolveExitPromise: (result?: unknown) => void = () => {};
 	rejectExitPromise: (reason?: Error) => void = () => {};
 	unsubscribeExit: () => void = () => {};
+	disconnectFromDevTools: () => void = () => {};
 
 	handleAppExit = (errorOrResult?: unknown): void => {
 		if (this.isUnmounted || this.isUnmounting) {
@@ -523,37 +380,127 @@ export default class Ink {
 	};
 
 	setCursorShape = (shape: CursorShape | undefined): void => {
-		this.cursorShape = shape;
 		this.log.setCursorShape(shape);
 	};
 
+	// Must stay referentially stable across `render()` calls: it feeds into App's
+	// `setRawMode` identity, so a new function per `rerender()` would make every
+	// `useInput`/`usePaste` re-run its raw-mode effect and reset the input parser,
+	// dropping keys and pastes that were still in flight.
+	handleKittyQueryResponse = (): void => {
+		this.finishKittyDetection?.(true);
+	};
+
+	// Same stability requirement as `handleKittyQueryResponse`.
+	handleInputReady = (): void => {
+		if (!this.pendingKittyFlags) {
+			this.enableKittyProtocol();
+			return;
+		}
+
+		const flags = this.pendingKittyFlags;
+		this.pendingKittyFlags = undefined;
+		this.confirmKittySupport(flags);
+	};
+
+	// Same stability requirement as `handleKittyQueryResponse`. App calls this right before it turns raw mode off.
+	disableKittyProtocol = (): void => {
+		if (
+			!this.kittyProtocolEnabled ||
+			!getWritableStreamState(this.options.stdout).canWriteToStdout
+		) {
+			return;
+		}
+
+		this.writeBestEffort(this.options.stdout, '\u{1B}[<u');
+		this.kittyProtocolEnabled = false;
+	};
+
 	restoreLastOutput = (): void => {
-		if (!this.interactive) {
+		// After clear(), the frame is off screen until the next render, so console output must not repaint it.
+		// Before the first frame, while its paint is still pending, there is nothing to restore either.
+		if (
+			!this.interactive ||
+			(this.lastOutputHeight === 0 && this.lastOutput !== '') ||
+			(this.deferredRender !== undefined &&
+				this.lastOutput === '' &&
+				this.lastOutputToRender === '')
+		) {
+			return;
+		}
+
+		// Screen-reader frames bypass `log()`, so restore them the same way: write, then sync log-update, with no cursor hide or placement.
+		if (this.isScreenReaderEnabled) {
+			this.options.stdout.write(this.lastOutputToRender);
+			this.log.setCursorPosition(undefined);
+			this.log.sync(this.lastOutputToRender);
 			return;
 		}
 
 		// Clear() resets log-update's cursor state, so replay the latest cursor intent
 		// before restoring output after external stdout/stderr writes.
 		this.log.setCursorPosition(this.cursorPosition);
-		this.log.setCursorShape(this.cursorShape);
-		this.log(this.lastOutputToRender || this.lastOutput + '\n');
-	};
-
-	calculateLayout = () => {
-		const terminalWidth = getWindowSize(this.options.stdout).columns;
-
-		this.rootNode.yogaNode!.setWidth(terminalWidth);
-
-		this.rootNode.yogaNode!.calculateLayout(
-			undefined,
-			undefined,
-			Yoga.DIRECTION_LTR,
+		this.log(
+			this.lastOutputToRender === ''
+				? this.lastOutput + '\n'
+				: this.lastOutputToRender,
 		);
 	};
 
-	// Resets `fullStaticOutput` when the <Static> identity changes so stale items from a previous instance are not replayed on future rewrites.
+	calculateLayout = () => {
+		const {yogaNode} = this.rootNode;
+
+		// Calling exit() from an effect unmounts synchronously, so React's teardown commit can land after the root Yoga node is freed. There is nothing left to lay out.
+		if (!yogaNode) {
+			return;
+		}
+
+		const terminalWidth = getWindowSize(this.options.stdout).columns;
+
+		yogaNode.setWidth(terminalWidth);
+
+		yogaNode.calculateLayout(undefined, undefined, Yoga.DIRECTION_LTR);
+	};
+
+	// Resets the accumulated static output when the <Static> identity changes so stale items from a previous instance are not replayed on future rewrites.
 	handleStaticChange = (): void => {
 		this.fullStaticOutput = '';
+		this.hasRenderedStaticOutput = false;
+
+		// Output that still waits for a paint goes with it. On the primary screen it stays and is written with the next paint, because those items belong in the scrollback.
+		if (this.options.debug || this.alternateScreen) {
+			this.pendingStaticOutput = '';
+		}
+	};
+
+	// <Static> drops the children it just rendered right after the commit, so this is the only chance to capture them. Their output is kept for the next paint, which is the redraw on resume while suspended.
+	onImmediateRender = (): void => {
+		const shouldDefer = this.shouldDeferRender();
+		if (shouldDefer || this.isSuspended) {
+			this.collectStaticOutput();
+		}
+
+		if (shouldDefer) {
+			this.requestRender('immediate');
+			return;
+		}
+
+		this.onRender();
+	};
+
+	flushDeferredRender = (): void => {
+		const kind = this.deferredRender;
+		// A write or `clear()` from a layout effect cleanup arrives in the middle of a commit, and a `rerender()` from a stdout write arrives in the middle of a paint. The paint stays pending until both are done.
+		if (
+			kind === undefined ||
+			this.rootNode.isCommitInProgress === true ||
+			this.isPainting
+		) {
+			return;
+		}
+
+		this.deferredRender = undefined;
+		this.runRender(kind);
 	};
 
 	onRender: () => void = () => {
@@ -580,20 +527,272 @@ export default class Ink {
 			this.nextRenderCommit = undefined;
 		}
 
+		// After clear(), the recorded frame is no longer on screen, so forget it and draw the next frame even when unchanged. Keep it while unmounting, so clear() followed by unmount() leaves the terminal clean.
+		if (
+			this.lastOutputHeight === 0 &&
+			this.lastOutput !== '' &&
+			!this.isUnmounting
+		) {
+			this.lastOutputToRender = '';
+		}
+
+		// `exit()` from an effect unmounts before `<Static>` has dropped the children it just rendered, so the final frame would write them a second time. Static changes that have not been rendered yet are still marked dirty.
+		// The redraw on resume can find them in the tree too, when an effect of the commit that added them resumes. If they are not marked dirty they were already written or collected while suspended, and if they are, that commit is still running and renders them right after.
+		const {pendingStaticOutput, isResumeRedraw} = this;
+		this.pendingStaticOutput = '';
+		this.isResumeRedraw = false;
+		// With deferred paints, <Static> output is collected at commit time, so children still in the tree here were collected already.
+		const isStaticOutputAlreadyWritten =
+			isResumeRedraw ||
+			((this.isUnmounting || this.usesDeferredPaint()) &&
+				!this.rootNode.isStaticDirty);
+
 		const startTime = performance.now();
 		const {output, outputHeight, staticOutput} = render(
 			this.rootNode,
 			this.isScreenReaderEnabled,
+			!isStaticOutputAlreadyWritten,
 		);
 
-		this.options.onRender?.({renderTime: performance.now() - startTime});
+		// The time it took to collect the pending <Static> output belongs to the frame that writes it.
+		const renderTime =
+			performance.now() - startTime + this.pendingStaticRenderTime;
+		this.pendingStaticRenderTime = 0;
 
+		// A paint requested from inside this one, for example by a `rerender()` in a stdout write, waits until it is done.
+		const wasPainting = this.isPainting;
+		this.isPainting = true;
+		try {
+			this.renderFrame(
+				output,
+				outputHeight,
+				pendingStaticOutput + staticOutput,
+			);
+			this.options.onRender?.({renderTime});
+		} finally {
+			this.isPainting = wasPainting;
+		}
+	};
+
+	constructor(options: Options) {
+		autoBind(this);
+
+		this.options = options;
+		this.rootNode = dom.createNode('ink-root');
+		this.rootNode.onComputeLayout = this.calculateLayout;
+
+		this.isScreenReaderEnabled =
+			options.isScreenReaderEnabled ??
+			process.env['INK_SCREEN_READER'] === 'true';
+		this.accessibilityContextValue = {
+			isScreenReaderEnabled: this.isScreenReaderEnabled,
+		};
+
+		// CI detection takes precedence: even a TTY stdout in CI defaults to non-interactive.
+		// Using Boolean(isTTY) (rather than an 'in' guard) correctly handles piped streams
+		// where the property is absent (e.g. `node app.js | cat`).
+		this.interactive = this.resolveInteractiveOption(options.interactive);
+
+		this.alternateScreen = false;
+
+		const isUnthrottled = options.debug || this.isScreenReaderEnabled;
+		const maxFps = options.maxFps ?? 30;
+		// Treat non-positive maxFps as an internal fallback case, not a supported
+		// "disable throttling" mode. Keep animation scheduling on a normal cadence
+		// so future changes don't accidentally reintroduce zero-delay loops.
+		const renderThrottleMs =
+			maxFps > 0 ? Math.max(1, Math.ceil(1000 / maxFps)) : 0;
+		this.renderThrottleMs = isUnthrottled ? 0 : renderThrottleMs;
+
+		if (isUnthrottled) {
+			this.rootNode.onRender = () => {
+				if (this.shouldDeferRender() || this.isSuspended) {
+					this.collectStaticOutput();
+				}
+
+				this.requestRender('throttled');
+			};
+
+			this.throttledOnRender = undefined;
+		} else {
+			const throttled = throttle(this.onRender, renderThrottleMs, {
+				leading: true,
+				trailing: true,
+			});
+			this.rootNode.onRender = () => {
+				this.hasPendingThrottledRender = true;
+				if (this.shouldDeferRender() || this.isSuspended) {
+					this.collectStaticOutput();
+				}
+
+				this.requestRender('throttled');
+			};
+
+			this.throttledOnRender = throttled;
+		}
+
+		this.rootNode.onImmediateRender = this.onImmediateRender;
+		this.rootNode.onStaticChange = this.handleStaticChange;
+		this.log = logUpdate.create(options.stdout, {
+			incremental: options.incrementalRendering,
+		});
+		this.cursorPosition = undefined;
+		this.throttledLog = isUnthrottled
+			? this.log
+			: throttle(
+					(output: string) => {
+						const shouldWrite = this.log.willRender(output);
+						const shouldSync = this.shouldSync();
+						if (shouldSync && shouldWrite) {
+							this.options.stdout.write(bsu);
+						}
+
+						this.log(output);
+
+						if (shouldSync && shouldWrite) {
+							this.options.stdout.write(esu);
+						}
+					},
+					undefined,
+					{
+						leading: true,
+						trailing: true,
+					},
+				);
+
+		// Ignore last render after unmounting a tree to prevent empty output before exit
+		this.isUnmounted = false;
+		this.isUnmounting = false;
+
+		// Store concurrent mode setting
+		this.isConcurrent = options.concurrent ?? false;
+
+		// Store last output to only rerender when needed
+		this.lastOutput = '';
+		this.lastOutputToRender = '';
+		this.lastOutputHeight = 0;
+		const {columns, rows} = getWindowSize(this.options.stdout);
+		this.lastTerminalWidth = columns;
+		this.lastTerminalHeight = rows;
+
+		this.fullStaticOutput = '';
+		this.hasRenderedStaticOutput = false;
+
+		// Use ConcurrentRoot for concurrent mode, LegacyRoot for legacy mode
+		const rootTag = options.concurrent ? ConcurrentRoot : LegacyRoot;
+
+		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+		this.container = reconciler.createContainer(
+			this.rootNode,
+			rootTag,
+			null,
+			false,
+			null,
+			'id',
+			() => {},
+			() => {},
+			() => {},
+			() => {},
+			null,
+		);
+
+		// Unmount when process exits. The plain `exit` listener covers the case where another copy of `signal-exit` (for example v4 next to Ink's v3) replaced `process.emit` after Ink registered, which drops Ink's `signal-exit` handler from the chain. `unmount` is idempotent, so running from both is fine.
+		this.unsubscribeExit = signalExit(this.unmount, {alwaysLast: false});
+		mountedInstances.add(this);
+		if (mountedInstances.size === 1) {
+			process.on('exit', unmountMountedInstances);
+		}
+
+		this.setAlternateScreen(Boolean(options.alternateScreen));
+
+		if (process.env['DEV'] === 'true') {
+			reconciler.injectIntoDevTools();
+			this.disconnectFromDevTools = connectToDevTools?.() ?? (() => {});
+		}
+
+		if (options.patchConsole) {
+			this.patchConsole();
+		}
+
+		if (this.interactive) {
+			options.stdout.on('resize', this.resized);
+
+			this.unsubscribeResize = () => {
+				options.stdout.off('resize', this.resized);
+			};
+		}
+
+		this.initKittyKeyboard();
+
+		this.exitPromise = new Promise((resolve, reject) => {
+			this.resolveExitPromise = resolve;
+			this.rejectExitPromise = reject;
+		});
+		// Prevent global unhandled-rejection crashes when app code exits with an
+		// error but consumers never call waitUntilExit().
+
+		void this.exitPromise.catch(noop);
+	}
+
+	// Debug mode keeps writing every commit as its own frame, which is what tests that read frames synchronously rely on.
+	private usesDeferredPaint(): boolean {
+		return this.interactive && !this.options.debug;
+	}
+
+	private shouldDeferRender(): boolean {
+		return this.usesDeferredPaint() && !this.isUnmounting && !this.isSuspended;
+	}
+
+	// React can reveal <Static> children without marking them dirty (an <Activity> going visible), and their layout effect drops them before the paint. So every commit whose paint is deferred or held back by a suspension collects the visible rows.
+	private collectStaticOutput(): void {
+		const startTime = performance.now();
+		this.pendingStaticOutput += renderStaticOutput(
+			this.rootNode,
+			this.isScreenReaderEnabled,
+		);
+		this.pendingStaticRenderTime += performance.now() - startTime;
+	}
+
+	private runRender(kind: 'throttled' | 'immediate'): void {
+		if (kind === 'throttled' && this.throttledOnRender) {
+			this.throttledOnRender();
+			return;
+		}
+
+		this.onRender();
+	}
+
+	private requestRender(kind: 'throttled' | 'immediate'): void {
+		if (!this.shouldDeferRender()) {
+			this.runRender(kind);
+			return;
+		}
+
+		const isScheduled = this.deferredRender !== undefined;
+		if (kind === 'immediate' || !isScheduled) {
+			this.deferredRender = kind;
+		}
+
+		if (isScheduled) {
+			return;
+		}
+
+		// Paint in a microtask, after React has flushed the updates scheduled by this commit's layout effects. In legacy mode `render()` paints sooner, as soon as React returns to it.
+		scheduleMicrotask(this.flushDeferredRender);
+	}
+
+	private renderFrame(
+		output: string,
+		outputHeight: number,
+		staticOutput: string,
+	): void {
 		// If <Static> output isn't empty, it means new children have been added to it
-		const hasStaticOutput = staticOutput && staticOutput !== '\n';
+		const hasStaticOutput = staticOutput !== '';
 
 		if (this.options.debug) {
 			if (hasStaticOutput) {
 				this.fullStaticOutput += staticOutput;
+				this.hasRenderedStaticOutput = true;
 			}
 
 			this.lastOutput = output;
@@ -615,54 +814,75 @@ export default class Ink {
 		}
 
 		if (this.isScreenReaderEnabled) {
-			const sync = this.shouldSync();
-			if (sync) {
+			const shouldSync = this.shouldSync();
+			if (shouldSync) {
 				this.options.stdout.write(bsu);
 			}
 
-			if (hasStaticOutput) {
-				// We need to erase the main output before writing new static output
-				const erase =
-					this.lastOutputHeight > 0
-						? ansiEscapes.eraseLines(this.lastOutputHeight)
-						: '';
-				this.options.stdout.write(erase + staticOutput);
-				// After erasing, the last output is gone, so we should reset its height
-				this.lastOutputHeight = 0;
-			}
+			const {columns: terminalWidth, rows: viewportRows} = getWindowSize(
+				this.options.stdout,
+			);
+			const wrappedOutput = wrapAnsi(output, terminalWidth, {
+				trim: false,
+				hard: true,
+			});
+			// End the frame with a newline like the interactive path does, so the cursor rests on its own row and the shell prompt or output written after exit starts there. Fullscreen frames keep the cursor on the last row.
+			const isFullscreen =
+				Boolean(this.options.stdout.isTTY) &&
+				wrappedOutput.split('\n').length >= viewportRows;
+			const outputToRender =
+				isFullscreen || wrappedOutput === ''
+					? wrappedOutput
+					: wrappedOutput + '\n';
 
-			if (output === this.lastOutput && !hasStaticOutput) {
-				if (sync) {
+			// This writer skips a frame that has not changed, so a cut-off frame is drawn again here when the terminal gains rows.
+			const previousViewportRows = this.lastTerminalHeight;
+			this.lastTerminalHeight = viewportRows;
+			const shouldRedrawCutOffFrame =
+				viewportRows > previousViewportRows &&
+				wasFrameCutOff({
+					isAlternateScreen: this.alternateScreen,
+					previousOutputHeight: this.lastOutputHeight,
+					previousViewportRows,
+				});
+
+			if (
+				!hasStaticOutput &&
+				!shouldRedrawCutOffFrame &&
+				outputToRender === this.lastOutputToRender
+			) {
+				if (shouldSync) {
 					this.options.stdout.write(esu);
 				}
 
 				return;
 			}
 
-			const terminalWidth = getWindowSize(this.options.stdout).columns;
-
-			const wrappedOutput = wrapAnsi(output, terminalWidth, {
-				trim: false,
-				hard: true,
-			});
-
-			// If we haven't erased yet, do it now.
+			// Erase the main output before writing new static output or replacing the frame.
+			// Log-update tracks the actual rows, including frames restored after external writes.
+			this.log.clear();
+			// After erasing, the last output is gone, so reset its height until the new frame is written.
+			this.lastOutputHeight = 0;
 			if (hasStaticOutput) {
-				this.options.stdout.write(wrappedOutput);
-			} else {
-				const erase =
-					this.lastOutputHeight > 0
-						? ansiEscapes.eraseLines(this.lastOutputHeight)
-						: '';
-				this.options.stdout.write(erase + wrappedOutput);
+				// Record the history first: the write can replace <Static>, which clears it.
+				if (this.alternateScreen) {
+					this.fullStaticOutput += staticOutput;
+				}
+
+				this.options.stdout.write(staticOutput);
 			}
 
-			this.lastOutput = output;
-			this.lastOutputToRender = wrappedOutput;
-			this.lastOutputHeight =
-				wrappedOutput === '' ? 0 : wrappedOutput.split('\n').length;
+			this.options.stdout.write(outputToRender);
 
-			if (sync) {
+			this.lastOutput = output;
+			this.lastOutputToRender = outputToRender;
+			this.lastOutputHeight =
+				wrappedOutput === '' ? 0 : outputToRender.split('\n').length;
+			// Screen-reader output uses its own cursor placement.
+			this.log.setCursorPosition(undefined);
+			this.log.sync(outputToRender);
+
+			if (shouldSync) {
 				this.options.stdout.write(esu);
 			}
 
@@ -670,7 +890,11 @@ export default class Ink {
 		}
 
 		if (hasStaticOutput) {
-			this.fullStaticOutput += staticOutput;
+			this.hasRenderedStaticOutput = true;
+
+			if (this.alternateScreen) {
+				this.fullStaticOutput += staticOutput;
+			}
 		}
 
 		this.renderInteractiveFrame(
@@ -678,13 +902,386 @@ export default class Ink {
 			outputHeight,
 			hasStaticOutput ? staticOutput : '',
 		);
-	};
+	}
+
+	private setAlternateScreen(isEnabled: boolean): void {
+		this.alternateScreen = this.resolveAlternateScreenOption(
+			isEnabled,
+			this.interactive,
+		);
+
+		if (!this.alternateScreen) {
+			return;
+		}
+
+		this.writeBestEffort(this.options.stdout, enterAlternativeScreenAtHome);
+		this.writeBestEffort(this.options.stdout, hideCursorEscape);
+	}
+
+	private resolveInteractiveOption(interactive: boolean | undefined): boolean {
+		return interactive ?? (!isInCi && Boolean(this.options.stdout.isTTY));
+	}
+
+	private resolveAlternateScreenOption(
+		alternateScreen: boolean | undefined,
+		isInteractive: boolean,
+	): boolean {
+		return (
+			Boolean(alternateScreen) &&
+			isInteractive &&
+			Boolean(this.options.stdout.isTTY)
+		);
+	}
+
+	private shouldSync(): boolean {
+		return shouldSynchronize(this.options.stdout, this.interactive);
+	}
+
+	// Best-effort write: streams may already be destroyed during shutdown.
+	private writeBestEffort(stream: OutputStream, data: string): void {
+		try {
+			stream.write(data);
+		} catch {}
+	}
+
+	// Waits for the exit promise to settle, suppressing any rejection.
+	// Errors are surfaced via waitUntilExit() instead.
+	private async awaitExit(): Promise<void> {
+		try {
+			await this.exitPromise;
+		} catch {}
+	}
+
+	private hasPendingConcurrentWork(): boolean {
+		const concurrentContainer = this.container as {
+			pendingLanes?: number;
+			callbackNode?: unknown;
+		};
+		return (
+			(concurrentContainer.pendingLanes ?? 0) !== 0 &&
+			concurrentContainer.callbackNode !== undefined &&
+			concurrentContainer.callbackNode !== null
+		);
+	}
+
+	private async awaitNextRender(): Promise<void> {
+		this.nextRenderCommit ??= Promise.withResolvers<void>();
+
+		return this.nextRenderCommit.promise;
+	}
+
+	private renderInteractiveFrame(
+		output: string,
+		outputHeight: number,
+		staticOutput: string,
+	): void {
+		const hasStaticOutput = staticOutput !== '';
+		const isStdoutTty = Boolean(this.options.stdout.isTTY);
+
+		// Detect fullscreen: output fills or exceeds terminal height.
+		// Only apply when writing to a real TTY — piped output always gets trailing newlines.
+		const viewportRows = isStdoutTty
+			? getWindowSize(this.options.stdout).rows
+			: 24;
+		const isFullscreen = isStdoutTty && outputHeight >= viewportRows;
+		const outputToRender = isFullscreen ? output : output + '\n';
+
+		const previousViewportRows = this.lastTerminalHeight;
+		const shouldClearTerminal = shouldClearTerminalForFrame({
+			isStdoutTty,
+			isAlternateScreen: this.alternateScreen,
+			viewportRows,
+			previousViewportRows,
+			previousOutputHeight: this.lastOutputHeight,
+			nextOutputHeight: outputHeight,
+			isCursorShown: this.log.getCursorPosition() !== undefined,
+			isUnmounting: this.isUnmounting,
+		});
+		this.lastTerminalHeight = viewportRows;
+
+		if (
+			!shouldClearTerminal &&
+			!hasStaticOutput &&
+			outputToRender === this.lastOutputToRender &&
+			!this.log.isCursorDirty()
+		) {
+			return;
+		}
+
+		// Keep the committed cursor position when its component skips rendering.
+		this.log.setCursorPosition(this.cursorPosition);
+
+		if (shouldClearTerminal) {
+			const shouldSync = this.shouldSync();
+			if (shouldSync) {
+				this.options.stdout.write(bsu);
+			}
+
+			// On the primary screen, erase only the previous frame. Everything above it, whether <Static> output, console writes or the shell's own history, is left where the terminal put it, so nothing needs to be replayed there. Replaying `fullStaticOutput` used to restore what `clearTerminal` wiped; with scrollback preserved it only stamps another copy of every <Static> line into history on each full clear. New <Static> output from this frame is still written once, ahead of the frame.
+			if (this.alternateScreen) {
+				// The alternate screen has no scrollback, so whatever the full clear erases or an overflowing frame pushed off the top is gone for good. Replay the accumulated static output, which already includes this frame's new items, ahead of the frame.
+				this.options.stdout.write(
+					homeAndEraseDown + this.fullStaticOutput + outputToRender,
+				);
+			} else if (this.lastOutputHeight >= viewportRows) {
+				// The previous frame filled the viewport, so erasing the viewport erases exactly that frame. The absolute sequence also sidesteps the cursor-relative erase that Windows consoles desynchronize (#969).
+				//
+				// When the terminal just lost rows while a useCursor() position was active, the real cursor sat above the bottom of the output, so the terminal dropped the rows below it instead of scrolling and the absolute origin can land on rows above the frame that Ink does not own. Walk up from the committed cursor position to the frame's top row instead.
+				let erasePrefix = homeAndEraseDown;
+				const previousCursor = this.log.getCursorPosition();
+				if (
+					!isWindowsConsole &&
+					previousCursor &&
+					viewportRows < previousViewportRows
+				) {
+					erasePrefix = buildEraseFromCursor(
+						this.lastOutputToRender.split('\n').length - 1,
+						previousCursor,
+						previousViewportRows,
+						viewportRows,
+					);
+				}
+
+				this.options.stdout.write(erasePrefix + staticOutput + outputToRender);
+			} else {
+				// The previous frame only covers the bottom of the viewport. Erase those rows relative to the cursor and let the new frame scroll whatever sits above them into scrollback naturally.
+				this.log.clear();
+				this.options.stdout.write(staticOutput + outputToRender);
+			}
+
+			this.lastOutput = output;
+			this.lastOutputToRender = outputToRender;
+			this.lastOutputHeight = outputHeight;
+			this.log.sync(outputToRender);
+
+			if (shouldSync) {
+				this.options.stdout.write(esu);
+			}
+
+			return;
+		}
+
+		// To ensure static output is cleanly rendered before main output, clear main output first
+		if (hasStaticOutput) {
+			const shouldSync = this.shouldSync();
+			if (shouldSync) {
+				this.options.stdout.write(bsu);
+			}
+
+			this.log.clear();
+			this.options.stdout.write(staticOutput);
+			this.log(outputToRender);
+
+			if (shouldSync) {
+				this.options.stdout.write(esu);
+			}
+		} else {
+			// ThrottledLog manages its own bsu/esu at actual write time
+			this.throttledLog(outputToRender);
+		}
+
+		this.lastOutput = output;
+		this.lastOutputToRender = outputToRender;
+		this.lastOutputHeight = outputHeight;
+	}
+
+	private initKittyKeyboard(): void {
+		// Protocol is opt-in: if kittyKeyboard is not specified, do nothing
+		if (!this.options.kittyKeyboard) {
+			return;
+		}
+
+		const options = this.options.kittyKeyboard;
+		const mode = options.mode ?? 'auto';
+
+		if (mode === 'disabled') {
+			return;
+		}
+
+		const flags: KittyFlagName[] = options.flags ?? ['disambiguateEscapeCodes'];
+
+		// 'enabled' force-enables the protocol as long as both streams are TTYs,
+		// regardless of the interactive setting (e.g. even in CI).
+		// The flags are pushed once raw mode is on: in a cooked tty nothing reads the key sequences, and Ctrl+C sent as one never raises `SIGINT`.
+		if (mode === 'enabled') {
+			if (isTty(this.options.stdin) && this.options.stdout.isTTY) {
+				this.kittyFlags = flags;
+			}
+
+			return;
+		}
+
+		// Auto mode: require interactive + TTY
+		if (
+			!this.interactive ||
+			!isTty(this.options.stdin) ||
+			!this.options.stdout.isTTY
+		) {
+			return;
+		}
+
+		// Auto mode: query the terminal for kitty keyboard protocol support.
+		// The CSI ? u query is safe to send to any terminal — unsupporting
+		// terminals simply won't respond, and the 200ms timeout handles that.
+		// This avoids maintaining a hardcoded whitelist of terminal names.
+		// The query waits until an input hook enables raw mode: in a cooked tty the terminal echoes the reply, and with no input listener it is left for the shell.
+		this.pendingKittyFlags = flags;
+	}
+
+	private confirmKittySupport(flags: KittyFlagName[]): void {
+		// Consume responses through App's normal input pipeline so user input is never read twice.
+		const finish = (isSupported: boolean): void => {
+			this.finishKittyDetection = undefined;
+			clearTimeout(timer);
+			if (!isSupported || this.isUnmounted) {
+				return;
+			}
+
+			// A response is only read while raw mode is on, so the flags can be pushed right away.
+			this.kittyFlags = flags;
+			this.enableKittyProtocol();
+		};
+
+		// Register before writing the query so immediate responses are not missed.
+		const timer = setTimeout(() => {
+			finish(false);
+		}, 200);
+		this.finishKittyDetection = finish;
+		this.options.stdout.write('\u{1B}[?u');
+	}
+
+	// Only called while raw mode is on. `disableKittyProtocol` pops the flags before raw mode goes off.
+	private enableKittyProtocol(): void {
+		if (
+			!this.kittyFlags ||
+			this.kittyProtocolEnabled ||
+			this.isUnmounted ||
+			!getWritableStreamState(this.options.stdout).canWriteToStdout
+		) {
+			return;
+		}
+
+		// Best effort, like the pop. The flags only count as pushed once the write went through, so a failed push is never popped.
+		try {
+			this.options.stdout.write(`\u{1B}[>${resolveFlags(this.kittyFlags)}u`);
+			this.kittyProtocolEnabled = true;
+		} catch {}
+	}
+
+	private beginSuspend(): void {
+		if (!this.interactive) {
+			return;
+		}
+
+		if (this.isSuspended) {
+			throw new Error(
+				'The terminal is already suspended. Resume the current suspension before suspending again.',
+			);
+		}
+
+		// Nothing is handed over once unmount has started, so don't mark the terminal as suspended: unmount skips its terminal cleanup while suspended.
+		if (this.isUnmounted || this.isUnmounting) {
+			return;
+		}
+
+		this.finishKittyDetection?.(false);
+		this.flushDeferredRender();
+		this.isSuspended = true;
+
+		try {
+			const {stdout} = this.options;
+			const {canWriteToStdout} = getWritableStreamState(stdout);
+
+			// Flush any pending render/log so the child starts from a settled screen.
+			settleThrottle(this.throttledOnRender, canWriteToStdout);
+			settleThrottle(this.throttledLog, canWriteToStdout);
+
+			if (canWriteToStdout) {
+				// Erase Ink's current frame, then show the cursor and re-arm the hide.
+				// The forced redraw on resume hides the cursor again.
+				this.log.clear();
+				this.log.done();
+
+				if (this.kittyProtocolEnabled) {
+					this.writeBestEffort(this.options.stdout, '\u{1B}[<u');
+					this.kittyProtocolEnabled = false;
+				}
+
+				if (this.alternateScreen) {
+					this.writeBestEffort(
+						this.options.stdout,
+						ansiEscapes.exitAlternativeScreen,
+					);
+				}
+			}
+
+			// Hand input back to the terminal (raw mode off, bracketed paste off).
+			this.pauseInput?.();
+		} catch (error) {
+			// If handing over the terminal fails partway, don't strand the app in a
+			// suspended state with no way back. Best-effort reclaim input, clear the
+			// flag, and rethrow so the caller sees the failure.
+			this.isSuspended = false;
+
+			try {
+				this.resumeInput?.();
+			} catch {}
+
+			throw error;
+		}
+	}
+
+	private async endSuspend(): Promise<void> {
+		if (!this.isSuspended) {
+			return;
+		}
+
+		this.isSuspended = false;
+
+		if (!this.interactive || this.isUnmounted || this.isUnmounting) {
+			return;
+		}
+
+		const {stdout} = this.options;
+		const {canWriteToStdout} = getWritableStreamState(stdout);
+
+		if (canWriteToStdout && this.alternateScreen) {
+			// Re-entering the alternate screen gives an empty buffer with no scrollback behind it, and the forced redraw below only carries new <Static> items. Replay the accumulated static output ahead of it, as the full-clear path does, so the rows the child process's turn erased come back. The debug redraw writes fullStaticOutput itself, so skip the replay there.
+			this.writeBestEffort(
+				this.options.stdout,
+				enterAlternativeScreenAtHome +
+					(this.options.debug ? '' : this.fullStaticOutput),
+			);
+		}
+
+		// Reclaim input only while the app still owns the terminal. After unmount, App cleanup has already restored raw mode, so resuming must not re-enable it. If raw mode comes back on, `handleInputReady` pushes the kitty keyboard protocol again. That has to follow the alternate screen switch, because each screen has its own keyboard mode stack.
+		this.resumeInput?.();
+
+		// Force a full redraw instead of diffing against the stale pre-suspension
+		// frame, which the child process may have overwritten. A redraw failure here
+		// is best-effort: it must not mask a callback error propagating through the
+		// caller's finally block.
+		this.lastOutput = '';
+		this.lastOutputToRender = '';
+		this.lastOutputHeight = 0;
+		this.log.reset();
+
+		try {
+			this.calculateLayout();
+			this.isResumeRedraw = true;
+			this.onRender();
+			await this.waitUntilRenderFlush();
+		} catch {}
+	}
 
 	render(node: ReactNode): void {
+		// Mounting a tree into an unmounted instance would run effects (such as enabling raw mode) that `unmount()` can no longer clean up.
+		if (this.isUnmounted || this.isUnmounting) {
+			return;
+		}
+
 		const tree = (
-			<AccessibilityContext.Provider
-				value={{isScreenReaderEnabled: this.isScreenReaderEnabled}}
-			>
+			<AccessibilityContext value={this.accessibilityContextValue}>
 				<App
 					stdin={this.options.stdin}
 					stdout={this.options.stdout}
@@ -700,10 +1297,13 @@ export default class Ink {
 					onWaitUntilRenderFlush={this.waitUntilRenderFlush}
 					onSuspendTerminal={this.suspendTerminal}
 					onRegisterInputControl={this.registerInputControl}
+					onKittyQueryResponse={this.handleKittyQueryResponse}
+					onInputReady={this.handleInputReady}
+					onRawModeDisable={this.disableKittyProtocol}
 				>
-					{node}
+					<RootNodeContext value={this.rootNode}>{node}</RootNodeContext>
 				</App>
-			</AccessibilityContext.Provider>
+			</AccessibilityContext>
 		);
 
 		if (this.options.concurrent) {
@@ -711,20 +1311,24 @@ export default class Ink {
 			reconciler.updateContainer(tree, this.container, null, noop);
 		} else {
 			// Legacy mode: use updateContainerSync + flushSyncWork (sync)
-			reconciler.updateContainerSync(tree, this.container, null, noop);
-			reconciler.flushSyncWork();
+			try {
+				reconciler.updateContainerSync(tree, this.container, null, noop);
+				reconciler.flushSyncWork();
+			} finally {
+				// Paint now, so the frame is on stdout when `render()` returns.
+				this.flushDeferredRender();
+			}
 		}
 	}
 
 	writeToStdout(data: string): void {
-		if (this.isUnmounted) {
-			return;
-		}
-
-		// While suspended, the terminal belongs to a child process. Don't erase or
-		// repaint Ink's frame around console output; the forced redraw on resume
-		// restores the screen.
-		if (this.isSuspended) {
+		if (
+			this.isUnmounted ||
+			// While suspended, the terminal belongs to a child process. Don't erase or
+			// repaint Ink's frame around console output; the forced redraw on resume
+			// restores the screen.
+			this.isSuspended
+		) {
 			return;
 		}
 
@@ -738,8 +1342,10 @@ export default class Ink {
 			return;
 		}
 
-		const sync = this.shouldSync();
-		if (sync) {
+		this.flushDeferredRender();
+
+		const shouldSync = this.shouldSync();
+		if (shouldSync) {
 			this.options.stdout.write(bsu);
 		}
 
@@ -747,18 +1353,17 @@ export default class Ink {
 		this.options.stdout.write(data);
 		this.restoreLastOutput();
 
-		if (sync) {
+		if (shouldSync) {
 			this.options.stdout.write(esu);
 		}
 	}
 
 	writeToStderr(data: string): void {
-		if (this.isUnmounted) {
-			return;
-		}
-
-		// See writeToStdout: stay off the terminal while suspended.
-		if (this.isSuspended) {
+		if (
+			this.isUnmounted ||
+			// See writeToStdout: stay off the terminal while suspended.
+			this.isSuspended
+		) {
 			return;
 		}
 
@@ -773,8 +1378,10 @@ export default class Ink {
 			return;
 		}
 
-		const sync = this.shouldSync();
-		if (sync) {
+		this.flushDeferredRender();
+
+		const shouldSync = this.shouldSync();
+		if (shouldSync) {
 			this.options.stdout.write(bsu);
 		}
 
@@ -782,7 +1389,7 @@ export default class Ink {
 		this.options.stderr.write(data);
 		this.restoreLastOutput();
 
-		if (sync) {
+		if (shouldSync) {
 			this.options.stdout.write(esu);
 		}
 	}
@@ -795,25 +1402,31 @@ export default class Ink {
 
 		this.isUnmounting = true;
 
-		if (this.beforeExitHandler) {
-			process.off('beforeExit', this.beforeExitHandler);
-			this.beforeExitHandler = undefined;
+		instancesAwaitingExit.delete(this);
+		if (instancesAwaitingExit.size === 0) {
+			process.off('beforeExit', unmountInstancesAwaitingExit);
 		}
 
-		const stdout = this.options.stdout as MaybeWritableStream;
-		const {canWriteToStdout, hasWritableState} = getWritableStreamState(stdout);
+		const {stdout} = this.options;
+		const {canWriteToStdout} = getWritableStreamState(stdout);
 
 		// Clear any pending throttled render timer on unmount. When stdout is writable,
 		// flush so the final frame is emitted; otherwise cancel to avoid delayed callbacks.
-		settleThrottle(this.throttledOnRender, canWriteToStdout);
+		// A deferred paint means the final frame below renders the same tree, so drop the trailing throttled call instead of painting it too.
+		settleThrottle(
+			this.throttledOnRender,
+			canWriteToStdout && this.deferredRender === undefined,
+		);
 
 		if (canWriteToStdout) {
 			// If throttling is enabled and there is already a pending render, flushing above
 			// is sufficient. Also avoid calling onRender() again when static output already
 			// exists, as that can duplicate <Static> children output on exit (see issue #397).
+			// A deferred paint that has not run yet is replaced by the final frame, so the tree is rendered once.
 			const shouldRenderFinalFrame =
 				!this.throttledOnRender ||
-				(!this.hasPendingThrottledRender && this.fullStaticOutput === '');
+				this.deferredRender !== undefined ||
+				(!this.hasPendingThrottledRender && !this.hasRenderedStaticOutput);
 
 			if (shouldRenderFinalFrame) {
 				this.calculateLayout();
@@ -826,6 +1439,10 @@ export default class Ink {
 		this.isUnmounted = true;
 
 		this.unsubscribeExit();
+		mountedInstances.delete(this);
+		if (mountedInstances.size === 0) {
+			process.off('exit', unmountMountedInstances);
+		}
 
 		// Flush any pending throttled log writes if possible, otherwise cancel to
 		// prevent delayed callbacks from writing to a closed stream.
@@ -844,13 +1461,17 @@ export default class Ink {
 			}
 
 			// Cancel any in-progress auto-detection before checking protocol state
-			if (this.cancelKittyDetection) {
-				this.cancelKittyDetection();
-			}
+			this.finishKittyDetection?.(false);
 
 			if (canWriteToStdout) {
 				if (this.kittyProtocolEnabled) {
-					this.writeBestEffort(this.options.stdout, '\u001B[<u');
+					this.writeBestEffort(this.options.stdout, '\u{1B}[<u');
+					this.kittyProtocolEnabled = false;
+				}
+
+				// While suspended, the frame is already erased, the cursor is shown and the alternate screen is exited. The terminal belongs to the child process, so leave it alone.
+				if (this.interactive && !this.options.debug && !this.isSuspended) {
+					this.log.done();
 				}
 
 				// Alternate-screen content is disposable by design. We intentionally
@@ -860,11 +1481,14 @@ export default class Ink {
 				// buffer switch adds fragile lifecycle-specific behavior, so Ink keeps
 				// alternate-screen teardown intentionally simple and best-effort.
 				if (this.alternateScreen) {
-					this.writeBestEffort(
-						this.options.stdout,
-						ansiEscapes.exitAlternativeScreen,
-					);
-					this.writeBestEffort(this.options.stdout, showCursorEscape);
+					if (!this.isSuspended) {
+						this.writeBestEffort(
+							this.options.stdout,
+							ansiEscapes.exitAlternativeScreen,
+						);
+						this.writeBestEffort(this.options.stdout, showCursorEscape);
+					}
+
 					this.alternateScreen = false;
 				}
 
@@ -876,19 +1500,21 @@ export default class Ink {
 					this.options.stdout.write(
 						this.options.debug ? '\n' : this.lastOutput + '\n',
 					);
-				} else if (!this.options.debug) {
-					this.log.done();
 				}
 			}
 
 			this.kittyProtocolEnabled = false;
 
 			instances.delete(this.options.stdout);
+			this.disconnectFromDevTools();
+
+			// By the time this runs, React has torn down the tree and freed the child Yoga nodes, but the root node is Ink's own. Free it and drop the reference so any late access is a no-op rather than a use-after-free, as `freeYogaSubtree` does.
+			this.rootNode.yogaNode?.free();
+			this.rootNode.yogaNode = undefined;
 
 			// Ensure all queued writes have been processed before resolving the
-			// exit promise. For real writable streams, queue an empty write as a
-			// barrier — its callback fires only after all prior writes complete.
-			// For non-stream objects (e.g. test spies), resolve on next tick.
+			// exit promise. Queue an empty write as a barrier — its callback fires
+			// only after all prior writes complete.
 			//
 			// When called from signal-exit during process shutdown (error is a
 			// number or null rather than undefined/Error), resolve synchronously
@@ -907,7 +1533,7 @@ export default class Ink {
 
 			if (isProcessExiting) {
 				resolveOrReject();
-			} else if (canWriteToStdout && hasWritableState) {
+			} else if (canWriteToStdout) {
 				this.options.stdout.write('', resolveOrReject);
 			} else {
 				setImmediate(resolveOrReject);
@@ -932,12 +1558,17 @@ export default class Ink {
 	}
 
 	async waitUntilExit(): Promise<unknown> {
-		if (!this.beforeExitHandler) {
-			this.beforeExitHandler = () => {
-				this.unmount();
-			};
+		if (!this.isUnmounting && !instancesAwaitingExit.has(this)) {
+			instancesAwaitingExit.set(this, false);
+			if (instancesAwaitingExit.size === 1) {
+				process.on('beforeExit', unmountInstancesAwaitingExit);
+			}
 
-			process.once('beforeExit', this.beforeExitHandler);
+			queueMicrotask(() => {
+				if (instancesAwaitingExit.has(this)) {
+					instancesAwaitingExit.set(this, true);
+				}
+			});
 		}
 
 		return this.exitPromise;
@@ -972,14 +1603,14 @@ export default class Ink {
 
 		reconciler.flushSyncWork();
 
-		const stdout = this.options.stdout as MaybeWritableStream;
-		const {canWriteToStdout, hasWritableState} = getWritableStreamState(stdout);
+		const {stdout} = this.options;
+		const {canWriteToStdout} = getWritableStreamState(stdout);
 
 		// Flush pending throttled render/log timers so their output is included in this wait.
 		settleThrottle(this.throttledOnRender, canWriteToStdout);
 		settleThrottle(this.throttledLog, canWriteToStdout);
 
-		if (canWriteToStdout && hasWritableState) {
+		if (canWriteToStdout) {
 			await new Promise<void>(resolve => {
 				this.options.stdout.write('', () => {
 					resolve();
@@ -992,12 +1623,14 @@ export default class Ink {
 	}
 
 	clear(): void {
-		if (this.interactive && !this.options.debug) {
-			this.log.clear();
-			// Sync lastOutput so that unmount's final onRender
-			// sees it as unchanged and log-update skips it
-			this.log.sync(this.lastOutputToRender || this.lastOutput + '\n');
+		if (!this.interactive || this.options.debug) {
+			return;
 		}
+
+		this.flushDeferredRender();
+		this.log.clear();
+		// Keep lastOutput so that unmount's final onRender sees it as unchanged, but no rows remain on screen.
+		this.lastOutputHeight = 0;
 	}
 
 	patchConsole(): void {
@@ -1008,9 +1641,7 @@ export default class Ink {
 		this.restoreConsole = patchConsole((stream, data) => {
 			if (stream === 'stdout') {
 				this.writeToStdout(data);
-			}
-
-			if (stream === 'stderr') {
+			} else if (stream === 'stderr') {
 				const isReactMessage = data.startsWith('The above error occurred');
 
 				if (!isReactMessage) {
@@ -1042,348 +1673,16 @@ export default class Ink {
 			return undefined;
 		}
 
+		let isResumed = false;
 		const resume = async (): Promise<void> => {
+			if (isResumed) {
+				return;
+			}
+
+			isResumed = true;
 			await this.endSuspend();
 		};
 
 		return {resume, [Symbol.asyncDispose]: resume};
-	}
-
-	private setAlternateScreen(enabled: boolean): void {
-		this.alternateScreen = this.resolveAlternateScreenOption(
-			enabled,
-			this.interactive,
-		);
-
-		if (this.alternateScreen) {
-			this.writeBestEffort(
-				this.options.stdout,
-				ansiEscapes.enterAlternativeScreen,
-			);
-			this.writeBestEffort(this.options.stdout, hideCursorEscape);
-		}
-	}
-
-	private resolveInteractiveOption(interactive: boolean | undefined): boolean {
-		return interactive ?? (!isInCi && Boolean(this.options.stdout.isTTY));
-	}
-
-	private resolveAlternateScreenOption(
-		alternateScreen: boolean | undefined,
-		interactive: boolean,
-	): boolean {
-		return (
-			Boolean(alternateScreen) &&
-			interactive &&
-			Boolean(this.options.stdout.isTTY)
-		);
-	}
-
-	private shouldSync(): boolean {
-		return shouldSynchronize(this.options.stdout, this.interactive);
-	}
-
-	// Best-effort write: streams may already be destroyed during shutdown.
-	private writeBestEffort(stream: NodeJS.WriteStream, data: string): void {
-		try {
-			stream.write(data);
-		} catch {}
-	}
-
-	// Waits for the exit promise to settle, suppressing any rejection.
-	// Errors are surfaced via waitUntilExit() instead.
-	private async awaitExit(): Promise<void> {
-		try {
-			await this.exitPromise;
-		} catch {}
-	}
-
-	private hasPendingConcurrentWork(): boolean {
-		const concurrentContainer = this.container as {
-			pendingLanes?: number;
-			callbackNode?: unknown;
-		};
-		return (
-			(concurrentContainer.pendingLanes ?? 0) !== 0 &&
-			concurrentContainer.callbackNode !== undefined &&
-			concurrentContainer.callbackNode !== null
-		);
-	}
-
-	private async awaitNextRender(): Promise<void> {
-		if (!this.nextRenderCommit) {
-			let resolveRender!: () => void;
-			const promise = new Promise<void>(resolve => {
-				resolveRender = resolve;
-			});
-			this.nextRenderCommit = {promise, resolve: resolveRender};
-		}
-
-		return this.nextRenderCommit.promise;
-	}
-
-	private renderInteractiveFrame(
-		output: string,
-		outputHeight: number,
-		staticOutput: string,
-	): void {
-		const hasStaticOutput = staticOutput !== '';
-		const isTty = this.options.stdout.isTTY;
-
-		// Detect fullscreen: output fills or exceeds terminal height.
-		// Only apply when writing to a real TTY — piped output always gets trailing newlines.
-		const viewportRows = isTty ? getWindowSize(this.options.stdout).rows : 24;
-		const isFullscreen = isTty && outputHeight >= viewportRows;
-		const outputToRender = isFullscreen ? output : output + '\n';
-
-		const shouldClearTerminal = shouldClearTerminalForFrame({
-			isTty,
-			viewportRows,
-			previousOutputHeight: this.lastOutputHeight,
-			nextOutputHeight: outputHeight,
-			isUnmounting: this.isUnmounting,
-		});
-
-		if (shouldClearTerminal) {
-			const sync = this.shouldSync();
-			if (sync) {
-				this.options.stdout.write(bsu);
-			}
-
-			this.options.stdout.write(
-				ansiEscapes.clearTerminal + this.fullStaticOutput + output,
-			);
-			this.lastOutput = output;
-			this.lastOutputToRender = outputToRender;
-			this.lastOutputHeight = outputHeight;
-			this.log.sync(outputToRender);
-
-			if (sync) {
-				this.options.stdout.write(esu);
-			}
-
-			return;
-		}
-
-		// To ensure static output is cleanly rendered before main output, clear main output first
-		if (hasStaticOutput) {
-			const sync = this.shouldSync();
-			if (sync) {
-				this.options.stdout.write(bsu);
-			}
-
-			this.log.clear();
-			this.options.stdout.write(staticOutput);
-			this.log(outputToRender);
-
-			if (sync) {
-				this.options.stdout.write(esu);
-			}
-		} else if (output !== this.lastOutput || this.log.isCursorDirty()) {
-			// ThrottledLog manages its own bsu/esu at actual write time
-			this.throttledLog(outputToRender);
-		}
-
-		this.lastOutput = output;
-		this.lastOutputToRender = outputToRender;
-		this.lastOutputHeight = outputHeight;
-	}
-
-	private initKittyKeyboard(): void {
-		// Protocol is opt-in: if kittyKeyboard is not specified, do nothing
-		if (!this.options.kittyKeyboard) {
-			return;
-		}
-
-		const opts = this.options.kittyKeyboard;
-		const mode = opts.mode ?? 'auto';
-
-		if (mode === 'disabled') {
-			return;
-		}
-
-		const flags: KittyFlagName[] = opts.flags ?? ['disambiguateEscapeCodes'];
-
-		// 'enabled' force-enables the protocol as long as both streams are TTYs,
-		// regardless of the interactive setting (e.g. even in CI).
-		if (mode === 'enabled') {
-			if (this.options.stdin.isTTY && this.options.stdout.isTTY) {
-				this.enableKittyProtocol(flags);
-			}
-
-			return;
-		}
-
-		// Auto mode: require interactive + TTY
-		if (
-			!this.interactive ||
-			!this.options.stdin.isTTY ||
-			!this.options.stdout.isTTY
-		) {
-			return;
-		}
-
-		// Auto mode: query the terminal for kitty keyboard protocol support.
-		// The CSI ? u query is safe to send to any terminal — unsupporting
-		// terminals simply won't respond, and the 200ms timeout handles that.
-		// This avoids maintaining a hardcoded whitelist of terminal names.
-		this.confirmKittySupport(flags);
-	}
-
-	private confirmKittySupport(flags: KittyFlagName[]): void {
-		const {stdin, stdout} = this.options;
-
-		let responseBuffer: number[] = [];
-
-		const cleanup = (): void => {
-			this.cancelKittyDetection = undefined;
-			clearTimeout(timer);
-			stdin.removeListener('data', onData);
-
-			// Re-emit any buffered data that wasn't the protocol response,
-			// so it isn't lost from Ink's normal input pipeline.
-			// Clear responseBuffer afterwards to make cleanup idempotent.
-			const remaining =
-				stripKittyQueryResponsesAndTrailingPartial(responseBuffer);
-			responseBuffer = [];
-			if (remaining.length > 0) {
-				stdin.unshift(Uint8Array.from(remaining));
-			}
-		};
-
-		const onData = (data: Uint8Array | string): void => {
-			const chunk = typeof data === 'string' ? textEncoder.encode(data) : data;
-			for (const byte of chunk) {
-				responseBuffer.push(byte);
-			}
-
-			if (hasCompleteKittyQueryResponse(responseBuffer)) {
-				cleanup();
-				if (!this.isUnmounted) {
-					this.enableKittyProtocol(flags);
-				}
-			}
-		};
-
-		// Attach listener before writing the query so that synchronous
-		// or immediate responses are not missed.
-		stdin.on('data', onData);
-		const timer = setTimeout(cleanup, 200);
-		this.cancelKittyDetection = cleanup;
-
-		stdout.write('\u001B[?u');
-	}
-
-	private enableKittyProtocol(flags: KittyFlagName[]): void {
-		this.options.stdout.write(`\u001B[>${resolveFlags(flags)}u`);
-		this.kittyProtocolEnabled = true;
-		// Remember the flags so suspendTerminal() can re-enable the same protocol
-		// after a child process has had the terminal.
-		this.kittyFlags = flags;
-	}
-
-	private beginSuspend(): void {
-		if (this.isSuspended) {
-			throw new Error(
-				'The terminal is already suspended. Resume the current suspension before suspending again.',
-			);
-		}
-
-		this.isSuspended = true;
-
-		if (!this.interactive || this.isUnmounted || this.isUnmounting) {
-			return;
-		}
-
-		try {
-			const stdout = this.options.stdout as MaybeWritableStream;
-			const {canWriteToStdout} = getWritableStreamState(stdout);
-
-			// Flush any pending render/log so the child starts from a settled screen.
-			settleThrottle(this.throttledOnRender, canWriteToStdout);
-			settleThrottle(this.throttledLog, canWriteToStdout);
-
-			if (canWriteToStdout) {
-				// Erase Ink's current frame, then show the cursor and re-arm the hide.
-				// The forced redraw on resume hides the cursor again.
-				this.log.clear();
-				this.log.done();
-
-				if (this.kittyProtocolEnabled) {
-					this.writeBestEffort(this.options.stdout, '\u001B[<u');
-				}
-
-				if (this.alternateScreen) {
-					this.writeBestEffort(
-						this.options.stdout,
-						ansiEscapes.exitAlternativeScreen,
-					);
-				}
-			}
-
-			// Hand input back to the terminal (raw mode off, bracketed paste off).
-			this.pauseInput?.();
-		} catch (error) {
-			// If handing over the terminal fails partway, don't strand the app in a
-			// suspended state with no way back. Best-effort reclaim input, clear the
-			// flag, and rethrow so the caller sees the failure.
-			this.isSuspended = false;
-
-			try {
-				this.resumeInput?.();
-			} catch {}
-
-			throw error;
-		}
-	}
-
-	private async endSuspend(): Promise<void> {
-		if (!this.isSuspended) {
-			return;
-		}
-
-		this.isSuspended = false;
-
-		// Reclaim input even mid-unmount: pauseInput already ran in beginSuspend, so
-		// restoring it is symmetric regardless of any state change during suspension.
-		this.resumeInput?.();
-
-		if (!this.interactive || this.isUnmounted || this.isUnmounting) {
-			return;
-		}
-
-		const stdout = this.options.stdout as MaybeWritableStream;
-		const {canWriteToStdout} = getWritableStreamState(stdout);
-
-		if (canWriteToStdout) {
-			if (this.alternateScreen) {
-				this.writeBestEffort(
-					this.options.stdout,
-					ansiEscapes.enterAlternativeScreen,
-				);
-			}
-
-			if (this.kittyProtocolEnabled && this.kittyFlags) {
-				this.writeBestEffort(
-					this.options.stdout,
-					`\u001B[>${resolveFlags(this.kittyFlags)}u`,
-				);
-			}
-		}
-
-		// Force a full redraw instead of diffing against the stale pre-suspension
-		// frame, which the child process may have overwritten. A redraw failure here
-		// is best-effort: it must not mask a callback error propagating through the
-		// caller's finally block.
-		this.lastOutput = '';
-		this.lastOutputToRender = '';
-		this.lastOutputHeight = 0;
-		this.log.reset();
-
-		try {
-			this.calculateLayout();
-			this.onRender();
-			await this.waitUntilRenderFlush();
-		} catch {}
 	}
 }

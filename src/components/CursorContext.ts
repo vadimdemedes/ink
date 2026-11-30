@@ -12,8 +12,7 @@ export type Props = {
 	/**
 	Set the cursor shape (DECSCUSR).
 
-	Pass `'default'` to actively restore the terminal's user-configured shape.
-	Pass `undefined` to leave the shape unchanged.
+	Pass `undefined` to restore the terminal's own shape if Ink changed it.
 	*/
 	readonly setCursorShape: (shape: CursorShape | undefined) => void;
 };

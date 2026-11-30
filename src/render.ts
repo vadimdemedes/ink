@@ -1,4 +1,4 @@
-import {Stream} from 'node:stream';
+import {Stream, type Writable} from 'node:stream';
 import process from 'node:process';
 import type {ReactNode} from 'react';
 import Ink, {type Options as InkOptions, type RenderMetrics} from './ink.js';
@@ -11,20 +11,20 @@ export type RenderOptions = {
 
 	@default process.stdout
 	*/
-	stdout?: NodeJS.WriteStream;
+	stdout?: NodeJS.WritableStream;
 
 	/**
 	Input stream where app will listen for input.
 
 	@default process.stdin
 	*/
-	stdin?: NodeJS.ReadStream;
+	stdin?: NodeJS.ReadableStream;
 
 	/**
 	Error stream.
 	@default process.stderr
 	*/
-	stderr?: NodeJS.WriteStream;
+	stderr?: NodeJS.WritableStream;
 
 	/**
 	If true, each update will be rendered as separate output, without replacing the previous one.
@@ -76,6 +76,8 @@ export type RenderOptions = {
 	/**
 	Enable incremental rendering mode which only updates changed lines instead of redrawing the entire output.
 	This can reduce flickering and improve performance for frequently updating UIs.
+	On changed lines, unchanged prefixes are also skipped when safe, preserving styles and grapheme boundaries.
+	Lines containing unsupported terminal controls fall back to whole-line updates.
 
 	@default false
 	*/
@@ -100,6 +102,8 @@ export type RenderOptions = {
 	Enables additional modifiers (super, hyper, capsLock, numLock) and
 	disambiguated key events in terminals that support the protocol.
 
+	The protocol is only active while raw mode is on, which means while a `useInput`, `usePaste` or `useFocus` hook is active or after `setRawMode(true)` from `useStdin`.
+
 	@see https://sw.kovidgoyal.net/kitty/keyboard-protocol/
 	*/
 	kittyKeyboard?: KittyKeyboardOptions;
@@ -115,7 +119,7 @@ export type RenderOptions = {
 
 	Note: Reusing the same stdout across multiple `render()` calls without unmounting is unsupported. Call `unmount()` first if you need to change this option or create a fresh instance.
 
-	@default true (false if in CI or `stdout.isTTY` is falsy)
+	Default: `true` (`false` if in CI or `stdout.isTTY` is falsy)
 	*/
 	interactive?: boolean;
 
@@ -198,20 +202,28 @@ Mount a component and render the output.
 */
 const render = (
 	node: ReactNode,
-	options?: NodeJS.WriteStream | RenderOptions,
+	options?: Writable | RenderOptions,
 ): Instance => {
+	const {
+		stdout = process.stdout,
+		stdin = process.stdin,
+		stderr = process.stderr,
+		exitOnCtrlC = true,
+		patchConsole = true,
+		...renderOptions
+	} = getOptions(options);
 	const inkOptions: InkOptions = {
-		stdout: process.stdout,
-		stdin: process.stdin,
-		stderr: process.stderr,
+		stdout,
+		stdin,
+		stderr,
 		debug: false,
-		exitOnCtrlC: true,
-		patchConsole: true,
+		exitOnCtrlC,
+		patchConsole,
 		maxFps: 30,
 		incrementalRendering: false,
 		concurrent: false,
 		alternateScreen: false,
-		...getOptions(options),
+		...renderOptions,
 	};
 
 	const instance: Ink = getInstance(
@@ -237,7 +249,7 @@ const render = (
 export default render;
 
 const getOptions = (
-	stdout: NodeJS.WriteStream | RenderOptions | undefined = {},
+	stdout: Writable | RenderOptions | undefined = {},
 ): RenderOptions => {
 	if (stdout instanceof Stream) {
 		return {
@@ -250,7 +262,7 @@ const getOptions = (
 };
 
 const getInstance = (
-	stdout: NodeJS.WriteStream,
+	stdout: NodeJS.WritableStream,
 	createInstance: () => Ink,
 ): Ink => {
 	const instance = instances.get(stdout);

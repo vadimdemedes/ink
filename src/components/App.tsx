@@ -11,7 +11,13 @@ import React, {
 } from 'react';
 import cliCursor from 'cli-cursor';
 import {type CursorPosition, type CursorShape} from '../log-update.js';
-import {createInputParser} from '../input-parser.js';
+import {
+	createInputParser,
+	isCompleteControlSequence,
+	type InputEvent,
+} from '../input-parser.js';
+import parseKeypress from '../parse-keypress.js';
+import {getRawModeStream, type OutputStream} from '../stream.js';
 import AppContext, {type SuspendTerminal} from './AppContext.js';
 import StdinContext from './StdinContext.js';
 import StdoutContext from './StdoutContext.js';
@@ -20,10 +26,6 @@ import FocusContext from './FocusContext.js';
 import AnimationContext from './AnimationContext.js';
 import CursorContext from './CursorContext.js';
 import ErrorBoundary from './ErrorBoundary.js';
-
-const tab = '\t';
-const shiftTab = '\u001B[Z';
-const escape = '\u001B';
 
 type AnimationSubscriber = {
 	readonly callback: (currentTime: number) => void;
@@ -34,15 +36,18 @@ type AnimationSubscriber = {
 
 type Props = {
 	readonly children: ReactNode;
-	readonly stdin: NodeJS.ReadStream;
-	readonly stdout: NodeJS.WriteStream;
-	readonly stderr: NodeJS.WriteStream;
+	readonly stdin: NodeJS.ReadableStream;
+	readonly stdout: OutputStream;
+	readonly stderr: OutputStream;
 	readonly writeToStdout: (data: string) => void;
 	readonly writeToStderr: (data: string) => void;
 	readonly exitOnCtrlC: boolean;
 	readonly onExit: (errorOrResult?: unknown) => void;
 	readonly onWaitUntilRenderFlush: () => Promise<void>;
 	readonly onSuspendTerminal: SuspendTerminal;
+	readonly onKittyQueryResponse: () => void;
+	readonly onInputReady: () => void;
+	readonly onRawModeDisable: () => void;
 	readonly onRegisterInputControl: (
 		pauseInput: () => void,
 		resumeInput: () => void,
@@ -56,6 +61,20 @@ type Props = {
 type Focusable = {
 	readonly id: string;
 	readonly isActive: boolean;
+};
+
+// Components sharing a custom ID are indistinguishable to focus, so navigation treats each ID as one slot at its first registration.
+const uniqueFocusables = (focusables: Focusable[]): Focusable[] => {
+	const seenIds = new Set<string>();
+
+	return focusables.filter(focusable => {
+		if (seenIds.has(focusable.id)) {
+			return false;
+		}
+
+		seenIds.add(focusable.id);
+		return true;
+	});
 };
 
 // Root component for all Ink apps
@@ -72,21 +91,21 @@ function App({
 	onExit,
 	onWaitUntilRenderFlush,
 	onSuspendTerminal,
+	onKittyQueryResponse,
+	onInputReady,
+	onRawModeDisable,
 	onRegisterInputControl,
 	setCursorPosition,
 	setCursorShape,
 	interactive,
 	renderThrottleMs,
 }: Props): React.ReactNode {
-	const [isFocusEnabled, setIsFocusEnabled] = useState(true);
+	const isFocusEnabledRef = useRef(true);
 	const [activeFocusId, setActiveFocusId] = useState<string | undefined>(
 		undefined,
 	);
-	// Focusables array is managed internally via setFocusables callback pattern
-	// eslint-disable-next-line react/hook-use-state
-	const [, setFocusables] = useState<Focusable[]>([]);
-	// Track focusables count for tab navigation check (avoids stale closure)
-	const focusablesCountRef = useRef(0);
+	// The registry is not rendered. Keep it current without nesting state updates, so focus changes are queued in call order.
+	const focusablesRef = useRef<Focusable[]>([]);
 	const animationSubscribersRef = useRef(
 		new Map<(currentTime: number) => void, AnimationSubscriber>(),
 	);
@@ -95,14 +114,15 @@ function App({
 	);
 	// Count how many components enabled raw mode to avoid disabling
 	// raw mode until all components don't need it anymore
-	const rawModeEnabledCount = useRef(0);
+	const rawModeEnabledCountRef = useRef(0);
 	const pendingDisableRawModeRef = useRef(false);
+	// Set while suspendTerminal() has handed input to a child process. Input hooks that change while it is set only update the ref counts; resumeInput restores the modes that still have an owner.
+	const isInputPausedRef = useRef(false);
 	// Count how many components enabled bracketed paste mode
-	const bracketedPasteModeEnabledCount = useRef(0);
-	// eslint-disable-next-line @typescript-eslint/naming-convention
-	const internal_eventEmitter = useRef(new EventEmitter());
+	const bracketedPasteModeEnabledCountRef = useRef(0);
+	const eventEmitterRef = useRef(new EventEmitter());
 	// Each useInput hook adds a listener, so the count can legitimately exceed the default limit of 10.
-	internal_eventEmitter.current.setMaxListeners(Infinity);
+	eventEmitterRef.current.setMaxListeners(Infinity);
 	// Store the currently attached readable listener to avoid stale closure issues
 	const readableListenerRef = useRef<(() => void) | undefined>(undefined);
 	const inputParserRef = useRef(createInputParser());
@@ -135,7 +155,7 @@ function App({
 			return;
 		}
 
-		let nextDueTime = Number.POSITIVE_INFINITY;
+		let nextDueTime = Infinity;
 
 		for (const subscriber of animationSubscribersRef.current.values()) {
 			// One shared timer is enough as long as it wakes at the earliest
@@ -201,14 +221,15 @@ function App({
 		[clearAnimationTimer, scheduleAnimationTick],
 	);
 
-	useEffect(() => {
-		return () => {
+	useEffect(
+		() => () => {
 			clearAnimationTimer();
-		};
-	}, [clearAnimationTimer]);
+		},
+		[clearAnimationTimer],
+	);
 
-	// Determines if TTY is supported on the provided stdin
-	const isRawModeSupported = stdin.isTTY;
+	const rawModeStdin = getRawModeStream(stdin);
+	const isRawModeSupported = rawModeStdin !== undefined;
 
 	const detachReadableListener = useCallback((): void => {
 		if (!readableListenerRef.current) {
@@ -226,18 +247,24 @@ function App({
 	}, [clearPendingInputFlush, detachReadableListener]);
 
 	const disableRawMode = useCallback((): void => {
+		if (!rawModeStdin) {
+			return;
+		}
+
 		pendingDisableRawModeRef.current = false;
-		stdin.setRawMode(false);
-		stdin.unref();
-		rawModeEnabledCount.current = 0;
+		// Ink pops the kitty keyboard protocol here, while the tty is still raw. In a cooked tty nothing reads the key sequences, and Ctrl+C sent as one never raises `SIGINT`.
+		onRawModeDisable();
+		rawModeStdin.setRawMode(false);
+		rawModeStdin.unref?.();
+		rawModeEnabledCountRef.current = 0;
 		clearInputState();
-	}, [stdin, clearInputState]);
+	}, [rawModeStdin, clearInputState, onRawModeDisable]);
 
 	const handleExit = useCallback(
 		(errorOrResult?: unknown): void => {
 			if (
 				isRawModeSupported &&
-				(rawModeEnabledCount.current > 0 || pendingDisableRawModeRef.current)
+				(rawModeEnabledCountRef.current > 0 || pendingDisableRawModeRef.current)
 			) {
 				disableRawMode();
 			}
@@ -249,25 +276,40 @@ function App({
 
 	const handleInput = useCallback(
 		(input: string): void => {
+			const key = parseKeypress(input);
+
 			// Exit on Ctrl+C
-			// eslint-disable-next-line unicorn/no-hex-escape
-			if (input === '\x03' && exitOnCtrlC) {
+			if (
+				exitOnCtrlC &&
+				key.ctrl &&
+				key.name === 'c' &&
+				key.eventType !== 'release'
+			) {
 				handleExit();
 				return;
 			}
 
 			// Reset focus when there's an active focused component on Esc
-			if (input === escape && isFocusEnabled) {
+			if (
+				isFocusEnabledRef.current &&
+				key.name === 'escape' &&
+				key.eventType !== 'release' &&
+				!key.shift &&
+				!key.ctrl &&
+				!key.meta &&
+				key.super !== true &&
+				key.hyper !== true
+			) {
 				setActiveFocusId(undefined);
 			}
 		},
-		[exitOnCtrlC, handleExit, isFocusEnabled],
+		[exitOnCtrlC, handleExit],
 	);
 
 	const emitInput = useCallback(
 		(input: string): void => {
 			handleInput(input);
-			internal_eventEmitter.current.emit('input', input);
+			eventEmitterRef.current.emit('input', input);
 		},
 		[handleInput],
 	);
@@ -277,7 +319,7 @@ function App({
 		pendingInputFlushRef.current = setTimeout(() => {
 			pendingInputFlushRef.current = undefined;
 			const pendingEscape = inputParserRef.current.flushPendingEscape();
-			if (!pendingEscape) {
+			if (pendingEscape === undefined || pendingEscape === '') {
 				return;
 			}
 
@@ -286,31 +328,55 @@ function App({
 	}, [clearPendingInputFlush, emitInput]);
 
 	const handleReadable = useCallback((): void => {
+		const handleInputEvent = (event: InputEvent): void => {
+			if (typeof event === 'string') {
+				// Protocol replies are consumed here; bracketed paste stays literal.
+				// eslint-disable-next-line no-control-regex, regexp/no-control-character -- Kitty keyboard query replies start with ESC.
+				if (/^\u{1B}\[\?\d+u$/u.test(event)) {
+					onKittyQueryResponse();
+					return;
+				}
+
+				// A complete CSI or SS3 sequence that maps to no key Ink can represent is not printable text. Terminal replies (focus in/out, cursor position, mouse, device attributes) and keys without a `Key` field would otherwise reach `useInput` with the ESC stripped, as if typed.
+				if (isCompleteControlSequence(event)) {
+					const key = parseKeypress(event);
+					if (!key.isKittyProtocol && key.name === '') {
+						return;
+					}
+				}
+
+				emitInput(event);
+			} else {
+				// Keep paste on a separate channel from `useInput` so key handlers
+				// don't need to branch on mixed key-vs-paste event shapes.
+				if (eventEmitterRef.current.listenerCount('paste') === 0) {
+					emitInput(event.paste);
+					return;
+				}
+
+				eventEmitterRef.current.emit('paste', event.paste);
+			}
+		};
+
 		clearPendingInputFlush();
 		let chunk;
 		// eslint-disable-next-line @typescript-eslint/no-restricted-types
 		while ((chunk = stdin.read() as string | null) !== null) {
-			const inputEvents = inputParserRef.current.push(chunk);
-			for (const event of inputEvents) {
-				if (typeof event === 'string') {
-					emitInput(event);
-				} else {
-					// Keep paste on a separate channel from `useInput` so key handlers
-					// don't need to branch on mixed key-vs-paste event shapes.
-					if (internal_eventEmitter.current.listenerCount('paste') === 0) {
-						emitInput(event.paste);
-						continue;
-					}
-
-					internal_eventEmitter.current.emit('paste', event.paste);
-				}
+			for (const event of inputParserRef.current.push(chunk)) {
+				handleInputEvent(event);
 			}
 		}
 
 		if (inputParserRef.current.hasPendingEscape()) {
 			schedulePendingInputFlush();
 		}
-	}, [stdin, emitInput, clearPendingInputFlush, schedulePendingInputFlush]);
+	}, [
+		stdin,
+		emitInput,
+		clearPendingInputFlush,
+		schedulePendingInputFlush,
+		onKittyQueryResponse,
+	]);
 
 	const attachReadableListener = useCallback((): void => {
 		if (readableListenerRef.current) {
@@ -320,66 +386,72 @@ function App({
 		// Store the listener reference to avoid stale closure when removing
 		readableListenerRef.current = handleReadable;
 		stdin.addListener('readable', handleReadable);
-	}, [stdin, handleReadable]);
+		onInputReady();
+	}, [stdin, handleReadable, onInputReady]);
 
 	const handleSetRawMode = useCallback(
 		(isEnabled: boolean): void => {
-			if (!isRawModeSupported) {
+			if (!rawModeStdin) {
 				if (stdin === process.stdin) {
 					throw new Error(
 						'Raw mode is not supported on the current process.stdin, which Ink uses as input stream by default.\nRead about how to prevent this error on https://github.com/vadimdemedes/ink/#israwmodesupported',
 					);
-				} else {
-					throw new Error(
-						'Raw mode is not supported on the stdin provided to Ink.\nRead about how to prevent this error on https://github.com/vadimdemedes/ink/#israwmodesupported',
-					);
 				}
+
+				throw new Error(
+					'Raw mode is not supported on the stdin provided to Ink.\nRead about how to prevent this error on https://github.com/vadimdemedes/ink/#israwmodesupported',
+				);
 			}
 
-			stdin.setEncoding('utf8');
+			rawModeStdin.setEncoding('utf8');
 
 			if (isEnabled) {
-				if (rawModeEnabledCount.current === 0) {
+				if (rawModeEnabledCountRef.current === 0) {
 					// A same-render component swap may have detached input handling while
 					// leaving terminal raw mode enabled until the queued disable runs.
 					const isRawModeAlreadyEnabled = pendingDisableRawModeRef.current;
 					pendingDisableRawModeRef.current = false;
 
-					if (!isRawModeAlreadyEnabled) {
-						stdin.ref();
-						stdin.setRawMode(true);
-					}
+					if (!isInputPausedRef.current) {
+						if (!isRawModeAlreadyEnabled) {
+							rawModeStdin.ref?.();
+							rawModeStdin.setRawMode(true);
+						}
 
-					attachReadableListener();
+						attachReadableListener();
+					}
 				}
 
-				rawModeEnabledCount.current++;
+				rawModeEnabledCountRef.current++;
 				return;
 			}
 
-			if (rawModeEnabledCount.current === 0) {
+			if (
+				rawModeEnabledCountRef.current === 0 ||
+				--rawModeEnabledCountRef.current !== 0 ||
+				// Nothing to release while suspended: pauseInput already did.
+				isInputPausedRef.current
+			) {
 				return;
 			}
 
-			if (--rawModeEnabledCount.current === 0) {
-				// Stop owning input immediately so pending parser state cannot leak into
-				// a replacement `useInput` component mounted in the same React update.
-				clearInputState();
+			// Stop owning input immediately so pending parser state cannot leak into
+			// a replacement `useInput` component mounted in the same React update.
+			clearInputState();
 
-				// Defer only the terminal raw-mode teardown so a same-render replacement
-				// can keep the process ref and raw mode active without a disable/enable cycle.
-				pendingDisableRawModeRef.current = true;
-				queueMicrotask(() => {
-					if (!pendingDisableRawModeRef.current) {
-						return;
-					}
+			// Defer only the terminal raw-mode teardown so a same-render replacement
+			// can keep the process ref and raw mode active without a disable/enable cycle.
+			pendingDisableRawModeRef.current = true;
+			queueMicrotask(() => {
+				if (!pendingDisableRawModeRef.current) {
+					return;
+				}
 
-					disableRawMode();
-				});
-			}
+				disableRawMode();
+			});
 		},
 		[
-			isRawModeSupported,
+			rawModeStdin,
 			stdin,
 			attachReadableListener,
 			clearInputState,
@@ -394,70 +466,73 @@ function App({
 			}
 
 			if (isEnabled) {
-				if (bracketedPasteModeEnabledCount.current === 0) {
-					stdout.write('\u001B[?2004h');
+				if (
+					bracketedPasteModeEnabledCountRef.current === 0 &&
+					!isInputPausedRef.current
+				) {
+					stdout.write('\u{1B}[?2004h');
 				}
 
-				bracketedPasteModeEnabledCount.current++;
+				bracketedPasteModeEnabledCountRef.current++;
 				return;
 			}
 
-			if (bracketedPasteModeEnabledCount.current === 0) {
+			if (bracketedPasteModeEnabledCountRef.current === 0) {
 				return;
 			}
 
-			if (--bracketedPasteModeEnabledCount.current === 0) {
-				stdout.write('\u001B[?2004l');
+			if (
+				--bracketedPasteModeEnabledCountRef.current === 0 &&
+				!isInputPausedRef.current
+			) {
+				stdout.write('\u{1B}[?2004l');
 			}
 		},
 		[stdout],
 	);
 
-	// Remembers which input modes were active so resumeInput can reinstate exactly
-	// those after a terminal suspension, without touching the ref counts (the React
-	// components still "own" raw mode/bracketed paste across the suspension).
-	const suspendedInputStateRef = useRef({
-		rawMode: false,
-		bracketedPaste: false,
-	});
-
+	// Pausing and resuming leave the ref counts untouched: the React components
+	// still "own" raw mode/bracketed paste across the suspension.
 	const pauseInput = useCallback((): void => {
-		const wasRawMode = isRawModeSupported && rawModeEnabledCount.current > 0;
-		const wasBracketedPaste = bracketedPasteModeEnabledCount.current > 0;
-		suspendedInputStateRef.current = {
-			rawMode: wasRawMode,
-			bracketedPaste: wasBracketedPaste,
-		};
+		isInputPausedRef.current = true;
 
-		if (wasBracketedPaste && stdout.isTTY) {
+		if (bracketedPasteModeEnabledCountRef.current > 0 && stdout.isTTY) {
 			try {
-				stdout.write('\u001B[?2004l');
+				stdout.write('\u{1B}[?2004l');
 			} catch {}
 		}
 
-		if (wasRawMode) {
-			stdin.setRawMode(false);
-			stdin.unref();
-			clearInputState();
+		// A queued raw-mode disable (last input hook released this commit) has not run yet, so raw mode is still on. Disable it now, before the child owns the terminal, and cancel the microtask.
+		if (!(
+			isRawModeSupported &&
+			(rawModeEnabledCountRef.current > 0 || pendingDisableRawModeRef.current)
+		)) {
+			return;
 		}
-	}, [isRawModeSupported, stdin, stdout, clearInputState]);
 
+		pendingDisableRawModeRef.current = false;
+		rawModeStdin?.setRawMode(false);
+		rawModeStdin?.unref?.();
+		clearInputState();
+	}, [isRawModeSupported, rawModeStdin, stdout, clearInputState]);
+
+	// Hooks may have changed while suspended, so restore only the modes that still have an owner.
 	const resumeInput = useCallback((): void => {
-		const {rawMode, bracketedPaste} = suspendedInputStateRef.current;
+		isInputPausedRef.current = false;
 
-		if (rawMode) {
-			stdin.setEncoding('utf8');
-			stdin.ref();
-			stdin.setRawMode(true);
+		if (isRawModeSupported && rawModeEnabledCountRef.current > 0) {
+			rawModeStdin?.setEncoding('utf8');
+			rawModeStdin?.ref?.();
+			rawModeStdin?.setRawMode(true);
 			attachReadableListener();
 		}
 
-		if (bracketedPaste && stdout.isTTY) {
+		if (bracketedPasteModeEnabledCountRef.current > 0 && stdout.isTTY) {
 			try {
-				stdout.write('\u001B[?2004h');
+				stdout.write('\u{1B}[?2004h');
 			} catch {}
 		}
-	}, [stdin, stdout, attachReadableListener]);
+	}, [isRawModeSupported, rawModeStdin, stdout, attachReadableListener]);
 
 	// Register input pause/resume in an insertion effect: it runs before every
 	// passive effect (parent and child), so a child that calls suspendTerminal()
@@ -473,9 +548,9 @@ function App({
 			currentFocusables: Focusable[],
 			currentActiveFocusId: string | undefined,
 		): string | undefined => {
-			const activeIndex = currentFocusables.findIndex(focusable => {
-				return focusable.id === currentActiveFocusId;
-			});
+			const activeIndex = currentFocusables.findIndex(
+				focusable => focusable.id === currentActiveFocusId,
+			);
 
 			for (
 				let index = activeIndex + 1;
@@ -499,9 +574,9 @@ function App({
 			currentFocusables: Focusable[],
 			currentActiveFocusId: string | undefined,
 		): string | undefined => {
-			const activeIndex = currentFocusables.findIndex(focusable => {
-				return focusable.id === currentActiveFocusId;
-			});
+			const activeIndex = currentFocusables.findIndex(
+				focusable => focusable.id === currentActiveFocusId,
+			);
 
 			for (let index = activeIndex - 1; index >= 0; index--) {
 				const focusable = currentFocusables[index];
@@ -517,171 +592,131 @@ function App({
 	);
 
 	const focusNext = useCallback((): void => {
-		setFocusables(currentFocusables => {
-			setActiveFocusId(currentActiveFocusId => {
-				const firstFocusableId = currentFocusables.find(
-					focusable => focusable.isActive,
-				)?.id;
-				const nextFocusableId = findNextFocusable(
-					currentFocusables,
-					currentActiveFocusId,
-				);
+		const currentFocusables = uniqueFocusables(focusablesRef.current);
+		setActiveFocusId(currentActiveFocusId => {
+			const firstFocusableId = currentFocusables.find(
+				focusable => focusable.isActive,
+			)?.id;
+			const nextFocusableId = findNextFocusable(
+				currentFocusables,
+				currentActiveFocusId,
+			);
 
-				return nextFocusableId ?? firstFocusableId;
-			});
-			return currentFocusables;
+			return nextFocusableId ?? firstFocusableId;
 		});
 	}, [findNextFocusable]);
 
 	const focusPrevious = useCallback((): void => {
-		setFocusables(currentFocusables => {
-			setActiveFocusId(currentActiveFocusId => {
-				const lastFocusableId = currentFocusables.findLast(
-					focusable => focusable.isActive,
-				)?.id;
-				const previousFocusableId = findPreviousFocusable(
-					currentFocusables,
-					currentActiveFocusId,
-				);
+		const currentFocusables = uniqueFocusables(focusablesRef.current);
+		setActiveFocusId(currentActiveFocusId => {
+			const lastFocusableId = currentFocusables.findLast(
+				focusable => focusable.isActive,
+			)?.id;
+			const previousFocusableId = findPreviousFocusable(
+				currentFocusables,
+				currentActiveFocusId,
+			);
 
-				return previousFocusableId ?? lastFocusableId;
-			});
-			return currentFocusables;
+			return previousFocusableId ?? lastFocusableId;
 		});
 	}, [findPreviousFocusable]);
 
 	// Handle tab navigation via effect that subscribes to input events
 	useEffect(() => {
 		const handleTabNavigation = (input: string): void => {
-			if (!isFocusEnabled || focusablesCountRef.current === 0) return;
-
-			if (input === tab) {
-				focusNext();
+			if (!isFocusEnabledRef.current || focusablesRef.current.length === 0) {
+				return;
 			}
 
-			if (input === shiftTab) {
+			const key = parseKeypress(input);
+			if (
+				key.name !== 'tab' ||
+				key.eventType === 'release' ||
+				key.ctrl ||
+				key.meta ||
+				key.super === true ||
+				key.hyper === true
+			) {
+				return;
+			}
+
+			if (key.shift) {
 				focusPrevious();
+			} else {
+				focusNext();
 			}
 		};
 
-		internal_eventEmitter.current.on('input', handleTabNavigation);
-		const emitter = internal_eventEmitter.current;
+		eventEmitterRef.current.on('input', handleTabNavigation);
+		const emitter = eventEmitterRef.current;
 
 		return () => {
 			emitter.off('input', handleTabNavigation);
 		};
-	}, [isFocusEnabled, focusNext, focusPrevious]);
+	}, [focusNext, focusPrevious]);
 
 	const enableFocus = useCallback((): void => {
-		setIsFocusEnabled(true);
+		isFocusEnabledRef.current = true;
 	}, []);
 
 	const disableFocus = useCallback((): void => {
-		setIsFocusEnabled(false);
+		isFocusEnabledRef.current = false;
+		setActiveFocusId(undefined);
 	}, []);
 
 	const focus = useCallback((id: string): void => {
-		setFocusables(currentFocusables => {
-			const hasFocusableId = currentFocusables.some(
-				focusable => focusable?.id === id,
-			);
+		const hasFocusableId = focusablesRef.current.some(
+			focusable => focusable.id === id && focusable.isActive,
+		);
 
-			if (hasFocusableId) {
-				setActiveFocusId(id);
-			}
-
-			return currentFocusables;
-		});
+		if (hasFocusableId) {
+			setActiveFocusId(id);
+		}
 	}, []);
 
 	const addFocusable = useCallback(
 		(id: string, {autoFocus}: {autoFocus: boolean}): void => {
-			setFocusables(currentFocusables => {
-				focusablesCountRef.current = currentFocusables.length + 1;
+			focusablesRef.current = [...focusablesRef.current, {id, isActive: true}];
 
-				return [
-					...currentFocusables,
-					{
-						id,
-						isActive: true,
-					},
-				];
-			});
-
-			if (autoFocus) {
-				setActiveFocusId(currentActiveFocusId => {
-					if (!currentActiveFocusId) {
-						return id;
-					}
-
-					return currentActiveFocusId;
-				});
+			if (autoFocus && isFocusEnabledRef.current) {
+				setActiveFocusId(currentActiveFocusId => currentActiveFocusId ?? id);
 			}
 		},
 		[],
 	);
 
 	const removeFocusable = useCallback((id: string): void => {
-		setActiveFocusId(currentActiveFocusId => {
-			if (currentActiveFocusId === id) {
-				return undefined;
-			}
+		setActiveFocusId(currentActiveFocusId =>
+			currentActiveFocusId === id ? undefined : currentActiveFocusId,
+		);
 
-			return currentActiveFocusId;
-		});
-
-		setFocusables(currentFocusables => {
-			const filtered = currentFocusables.filter(focusable => {
-				return focusable.id !== id;
-			});
-			focusablesCountRef.current = filtered.length;
-
-			return filtered;
-		});
+		focusablesRef.current = focusablesRef.current.filter(
+			focusable => focusable.id !== id,
+		);
 	}, []);
 
 	const activateFocusable = useCallback((id: string): void => {
-		setFocusables(currentFocusables =>
-			currentFocusables.map(focusable => {
-				if (focusable.id !== id) {
-					return focusable;
-				}
-
-				return {
-					id,
-					isActive: true,
-				};
-			}),
+		focusablesRef.current = focusablesRef.current.map(focusable =>
+			focusable.id === id ? {id, isActive: true} : focusable,
 		);
 	}, []);
 
 	const deactivateFocusable = useCallback((id: string): void => {
-		setActiveFocusId(currentActiveFocusId => {
-			if (currentActiveFocusId === id) {
-				return undefined;
-			}
+		setActiveFocusId(currentActiveFocusId =>
+			currentActiveFocusId === id ? undefined : currentActiveFocusId,
+		);
 
-			return currentActiveFocusId;
-		});
-
-		setFocusables(currentFocusables =>
-			currentFocusables.map(focusable => {
-				if (focusable.id !== id) {
-					return focusable;
-				}
-
-				return {
-					id,
-					isActive: false,
-				};
-			}),
+		focusablesRef.current = focusablesRef.current.map(focusable =>
+			focusable.id === id ? {id, isActive: false} : focusable,
 		);
 	}, []);
 
 	// Handle cursor visibility, raw mode, and bracketed paste mode cleanup on unmount
-	useEffect(() => {
-		return () => {
-			const canWriteToStdout = !stdout.destroyed && !stdout.writableEnded;
+	useEffect(
+		() => () => {
+			// While suspended, the cursor is already shown and bracketed paste is already off. The terminal belongs to the child process, so don't write to it.
+			const canWriteToStdout =
+				!stdout.destroyed && !stdout.writableEnded && !isInputPausedRef.current;
 
 			if (interactive && canWriteToStdout) {
 				cliCursor.show(stdout);
@@ -689,20 +724,23 @@ function App({
 
 			if (
 				isRawModeSupported &&
-				(rawModeEnabledCount.current > 0 || pendingDisableRawModeRef.current)
+				(rawModeEnabledCountRef.current > 0 || pendingDisableRawModeRef.current)
 			) {
 				disableRawMode();
 			}
 
-			if (bracketedPasteModeEnabledCount.current > 0) {
-				if (stdout.isTTY && canWriteToStdout) {
-					stdout.write('\u001B[?2004l');
-				}
-
-				bracketedPasteModeEnabledCount.current = 0;
+			if (!(bracketedPasteModeEnabledCountRef.current > 0)) {
+				return;
 			}
-		};
-	}, [stdout, isRawModeSupported, disableRawMode, interactive]);
+
+			if (canWriteToStdout && stdout.isTTY) {
+				stdout.write('\u{1B}[?2004l');
+			}
+
+			bracketedPasteModeEnabledCountRef.current = 0;
+		},
+		[stdout, isRawModeSupported, disableRawMode, interactive],
+	);
 
 	// Memoize context values to prevent unnecessary re-renders
 	const appContextValue = useMemo(
@@ -723,7 +761,7 @@ function App({
 			// eslint-disable-next-line @typescript-eslint/naming-convention
 			internal_exitOnCtrlC: exitOnCtrlC,
 			// eslint-disable-next-line @typescript-eslint/naming-convention
-			internal_eventEmitter: internal_eventEmitter.current,
+			internal_eventEmitter: eventEmitterRef.current,
 		}),
 		[
 			stdin,
@@ -794,21 +832,21 @@ function App({
 	);
 
 	return (
-		<AppContext.Provider value={appContextValue}>
-			<StdinContext.Provider value={stdinContextValue}>
-				<StdoutContext.Provider value={stdoutContextValue}>
-					<StderrContext.Provider value={stderrContextValue}>
-						<FocusContext.Provider value={focusContextValue}>
-							<AnimationContext.Provider value={animationContextValue}>
-								<CursorContext.Provider value={cursorContextValue}>
+		<AppContext value={appContextValue}>
+			<StdinContext value={stdinContextValue}>
+				<StdoutContext value={stdoutContextValue}>
+					<StderrContext value={stderrContextValue}>
+						<FocusContext value={focusContextValue}>
+							<AnimationContext value={animationContextValue}>
+								<CursorContext value={cursorContextValue}>
 									<ErrorBoundary onError={handleExit}>{children}</ErrorBoundary>
-								</CursorContext.Provider>
-							</AnimationContext.Provider>
-						</FocusContext.Provider>
-					</StderrContext.Provider>
-				</StdoutContext.Provider>
-			</StdinContext.Provider>
-		</AppContext.Provider>
+								</CursorContext>
+							</AnimationContext>
+						</FocusContext>
+					</StderrContext>
+				</StdoutContext>
+			</StdinContext>
+		</AppContext>
 	);
 }
 
