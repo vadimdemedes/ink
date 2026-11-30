@@ -1,5 +1,5 @@
-import React, {useContext, type ReactNode} from 'react';
-import {accessibilityContext} from './AccessibilityContext.js';
+import React, {use, type ReactNode} from 'react';
+import {AccessibilityContext} from './AccessibilityContext.js';
 
 export type Props = {
 	/**
@@ -23,20 +23,24 @@ export default function Transform({
 	transform,
 	accessibilityLabel,
 }: Props) {
-	const {isScreenReaderEnabled} = useContext(accessibilityContext);
+	const {isScreenReaderEnabled} = use(AccessibilityContext);
+	const childrenOrAccessibilityLabel = isScreenReaderEnabled
+		? (accessibilityLabel ?? children)
+		: children;
 
-	if (children === undefined || children === null) {
+	if (
+		childrenOrAccessibilityLabel === undefined ||
+		childrenOrAccessibilityLabel === null
+	) {
 		return null;
 	}
 
 	return (
 		<ink-text
 			style={{flexGrow: 0, flexShrink: 1, flexDirection: 'row'}}
-			internal_transform={transform}
+			internal_transform={isScreenReaderEnabled ? undefined : transform}
 		>
-			{isScreenReaderEnabled && accessibilityLabel
-				? accessibilityLabel
-				: children}
+			{childrenOrAccessibilityLabel}
 		</ink-text>
 	);
 }

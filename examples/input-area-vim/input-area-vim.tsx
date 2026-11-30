@@ -40,7 +40,7 @@ function InputArea() {
 			return;
 		}
 
-		if (!key.ctrl && !key.meta && input) {
+		if (input !== '' && !key.ctrl && !key.meta) {
 			setText(previous => previous + input);
 		}
 	});

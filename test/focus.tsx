@@ -1,10 +1,11 @@
 import EventEmitter from 'node:events';
+import test, {type TestContext} from 'node:test';
 import React, {useEffect} from 'react';
 import delay from 'delay';
-import test from 'ava';
 import {spy, stub} from 'sinon';
 import {render, Box, Text, useFocus, useFocusManager} from '../src/index.js';
 import createStdout from './helpers/create-stdout.js';
+import {act} from './helpers/act.js';
 
 const createStdin = () => {
 	const stdin = new EventEmitter() as unknown as NodeJS.WriteStream;
@@ -19,7 +20,7 @@ const createStdin = () => {
 };
 
 const emitReadable = (stdin: NodeJS.WriteStream, chunk: string) => {
-	/* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-assignment */
+	/* eslint-disable @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-assignment -- Sinon stub methods are loosely typed. */
 	const read = stdin.read as ReturnType<typeof stub>;
 	read.onCall(0).returns(chunk);
 	read.onCall(1).returns(null);
@@ -112,7 +113,55 @@ function Item({label, autoFocus, disabled = false}: ItemProps) {
 	);
 }
 
-test('do not focus on register when auto focus is off', async t => {
+for (const [name, input, expected] of [
+	['Tab', '\u{1B}[9u', ['First', 'Second ✔', 'Third']],
+	['Shift+Tab', '\u{1B}[9;2u', ['First', 'Second', 'Third ✔']],
+	['Tab repeat', '\u{1B}[9;1:2u', ['First', 'Second ✔', 'Third']],
+	['Tab release', '\u{1B}[9;1:3u', ['First ✔', 'Second', 'Third']],
+	['Ctrl+Tab', '\u{1B}[9;5u', ['First ✔', 'Second', 'Third']],
+	['Alt+Tab', '\u{1B}[9;3u', ['First ✔', 'Second', 'Third']],
+	['Super+Tab', '\u{1B}[9;9u', ['First ✔', 'Second', 'Third']],
+	['Hyper+Tab', '\u{1B}[9;17u', ['First ✔', 'Second', 'Third']],
+	['Escape', '\u{1B}[27u', ['First', 'Second', 'Third']],
+	['Escape repeat', '\u{1B}[27;1:2u', ['First', 'Second', 'Third']],
+	['Escape release', '\u{1B}[27;1:3u', ['First ✔', 'Second', 'Third']],
+	['Shift+Escape', '\u{1B}[27;2u', ['First ✔', 'Second', 'Third']],
+	['Ctrl+Escape', '\u{1B}[27;5u', ['First ✔', 'Second', 'Third']],
+	['Alt+Escape', '\u{1B}[27;3u', ['First ✔', 'Second', 'Third']],
+	['Super+Escape', '\u{1B}[27;9u', ['First ✔', 'Second', 'Third']],
+	['Hyper+Escape', '\u{1B}[27;17u', ['First ✔', 'Second', 'Third']],
+] as const) {
+	test(`focus navigation handles kitty ${name}`, async (t: TestContext) => {
+		const stdout = createStdout();
+		const stdin = createStdin();
+		let instance!: ReturnType<typeof render>;
+		await act(async () => {
+			instance = render(<Test autoFocus />, {
+				stdout,
+				stdin,
+				debug: true,
+				concurrent: true,
+			});
+		});
+		t.after(async () => {
+			await act(async () => {
+				instance.unmount();
+			});
+		});
+		t.assert.strictEqual(
+			stdout.get(),
+			['First ✔', 'Second', 'Third'].join('\n'),
+		);
+
+		await act(async () => {
+			emitReadable(stdin, input);
+		});
+
+		t.assert.strictEqual(stdout.get(), expected.join('\n'));
+	});
+}
+
+test('do not focus on register when auto focus is off', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test />, {
@@ -123,13 +172,13 @@ test('do not focus on register when auto focus is off', async t => {
 
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('focus the first component to register', async t => {
+test('focus the first component to register', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus />, {
@@ -140,31 +189,71 @@ test('focus the first component to register', async t => {
 
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First ✔', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('unfocus active component on Esc', async t => {
+test('generated focus IDs remain distinct when random values collide', async (t: TestContext) => {
+	const random = stub(Math, 'random').returns(0.123456);
+	t.after(() => {
+		random.restore();
+	});
 	const stdout = createStdout();
 	const stdin = createStdin();
-	render(<Test />, {
+	let instance!: ReturnType<typeof render>;
+
+	await act(async () => {
+		instance = render(<Test autoFocus />, {
+			stdout,
+			stdin,
+			debug: true,
+			concurrent: true,
+		});
+	});
+	t.after(async () => {
+		await act(async () => {
+			instance.unmount();
+		});
+	});
+
+	t.assert.strictEqual(stdout.get(), 'First ✔\nSecond\nThird');
+
+	await act(async () => {
+		emitReadable(stdin, '\t');
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔\nThird');
+
+	await act(async () => {
+		emitReadable(stdin, '\t');
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond\nThird ✔');
+});
+
+test('unfocus active component on Esc', async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+	const {unmount} = render(<Test autoFocus />, {
 		stdout,
 		stdin,
 		debug: true,
 	});
+	t.after(() => {
+		unmount();
+	});
 
 	await delay(50);
-	emitReadable(stdin, '\u001B');
+	t.assert.strictEqual(stdout.get(), ['First ✔', 'Second', 'Third'].join('\n'));
+	emitReadable(stdin, '\u{1B}');
 	await delay(50);
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('switch focus to first component on Tab', async t => {
+test('switch focus to first component on Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test />, {
@@ -177,13 +266,13 @@ test('switch focus to first component on Tab', async t => {
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First ✔', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('switch focus to the next component on Tab', async t => {
+test('switch focus to the next component on Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test />, {
@@ -197,13 +286,32 @@ test('switch focus to the next component on Tab', async t => {
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second ✔', 'Third'].join('\n'),
 	);
 });
 
-test('switch focus to the first component if currently focused component is the last one on Tab', async t => {
+test('switch focus to the next component when two Tabs arrive in one chunk', async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+	render(<Test />, {
+		stdout,
+		stdin,
+		debug: true,
+	});
+
+	await delay(50);
+	emitReadable(stdin, '\t\t');
+	await delay(50);
+
+	t.assert.strictEqual(
+		(stdout.write as any).lastCall.args[0],
+		['First', 'Second ✔', 'Third'].join('\n'),
+	);
+});
+
+test('switch focus to the first component if currently focused component is the last one on Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus />, {
@@ -217,7 +325,7 @@ test('switch focus to the first component if currently focused component is the 
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third ✔'].join('\n'),
 	);
@@ -225,13 +333,13 @@ test('switch focus to the first component if currently focused component is the 
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First ✔', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('skip disabled component on Tab', async t => {
+test('skip disabled component on Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus disableSecond />, {
@@ -244,13 +352,13 @@ test('skip disabled component on Tab', async t => {
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third ✔'].join('\n'),
 	);
 });
 
-test('switch focus to the previous component on Shift+Tab', async t => {
+test('switch focus to the previous component on Shift+Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus />, {
@@ -263,21 +371,21 @@ test('switch focus to the previous component on Shift+Tab', async t => {
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second ✔', 'Third'].join('\n'),
 	);
 
-	emitReadable(stdin, '\u001B[Z');
+	emitReadable(stdin, '\u{1B}[Z');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First ✔', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('switch focus to the last component if currently focused component is the first one on Shift+Tab', async t => {
+test('switch focus to the last component if currently focused component is the first one on Shift+Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus />, {
@@ -287,16 +395,16 @@ test('switch focus to the last component if currently focused component is the f
 	});
 
 	await delay(50);
-	emitReadable(stdin, '\u001B[Z');
+	emitReadable(stdin, '\u{1B}[Z');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third ✔'].join('\n'),
 	);
 });
 
-test('skip disabled component on Shift+Tab', async t => {
+test('skip disabled component on Shift+Tab', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus disableSecond />, {
@@ -306,17 +414,17 @@ test('skip disabled component on Shift+Tab', async t => {
 	});
 
 	await delay(50);
-	emitReadable(stdin, '\u001B[Z');
-	emitReadable(stdin, '\u001B[Z');
+	emitReadable(stdin, '\u{1B}[Z');
+	emitReadable(stdin, '\u{1B}[Z');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First ✔', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('reset focus when focused component unregisters', async t => {
+test('reset focus when focused component unregisters', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -329,10 +437,13 @@ test('reset focus when focused component unregisters', async t => {
 	rerender(<Test autoFocus showFirst={false} />);
 	await delay(50);
 
-	t.is((stdout.write as any).lastCall.args[0], ['Second', 'Third'].join('\n'));
+	t.assert.strictEqual(
+		(stdout.write as any).lastCall.args[0],
+		['Second', 'Third'].join('\n'),
+	);
 });
 
-test('focus first component after focused component unregisters', async t => {
+test('focus first component after focused component unregisters', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -345,18 +456,21 @@ test('focus first component after focused component unregisters', async t => {
 	rerender(<Test autoFocus showFirst={false} />);
 	await delay(50);
 
-	t.is((stdout.write as any).lastCall.args[0], ['Second', 'Third'].join('\n'));
+	t.assert.strictEqual(
+		(stdout.write as any).lastCall.args[0],
+		['Second', 'Third'].join('\n'),
+	);
 
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['Second ✔', 'Third'].join('\n'),
 	);
 });
 
-test('toggle focus management', async t => {
+test('toggle focus management', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -366,28 +480,62 @@ test('toggle focus management', async t => {
 	});
 
 	await delay(50);
+	t.assert.strictEqual(stdout.get(), ['First ✔', 'Second', 'Third'].join('\n'));
+
 	rerender(<Test autoFocus disabled />);
 	await delay(50);
+	t.assert.strictEqual(stdout.get(), ['First', 'Second', 'Third'].join('\n'));
+
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
-		(stdout.write as any).lastCall.args[0],
-		['First ✔', 'Second', 'Third'].join('\n'),
-	);
+	t.assert.strictEqual(stdout.get(), ['First', 'Second', 'Third'].join('\n'));
 
 	rerender(<Test autoFocus />);
 	await delay(50);
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
-		(stdout.write as any).lastCall.args[0],
-		['First', 'Second ✔', 'Third'].join('\n'),
-	);
+	t.assert.strictEqual(stdout.get(), ['First ✔', 'Second', 'Third'].join('\n'));
 });
 
-test('manually focus next component', async t => {
+test('new components do not auto-focus while focus management is disabled', async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+	let disableFocus!: () => void;
+	let enableFocus!: () => void;
+	function Controller() {
+		({disableFocus, enableFocus} = useFocusManager());
+		return null;
+	}
+
+	const app = render(<Controller />, {stdout, stdin, debug: true});
+	t.after(() => {
+		app.unmount();
+	});
+	await app.waitUntilRenderFlush();
+	disableFocus();
+	await app.waitUntilRenderFlush();
+	app.rerender(
+		<>
+			<Controller />
+			<ItemWithId autoFocus id="new" label="New" />
+		</>,
+	);
+	await app.waitUntilRenderFlush();
+	t.assert.strictEqual(stdout.get(), 'New');
+
+	enableFocus();
+	await app.waitUntilRenderFlush();
+	t.assert.strictEqual(stdout.get(), 'New');
+	await act(async () => {
+		emitReadable(stdin, '\t');
+	});
+	await app.waitUntilRenderFlush();
+	t.assert.strictEqual(stdout.get(), 'New ✔');
+});
+
+test('manually focus next component', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -400,13 +548,13 @@ test('manually focus next component', async t => {
 	rerender(<Test autoFocus focusNext />);
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second ✔', 'Third'].join('\n'),
 	);
 });
 
-test('manually focus previous component', async t => {
+test('manually focus previous component', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -419,13 +567,13 @@ test('manually focus previous component', async t => {
 	rerender(<Test autoFocus focusPrevious />);
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third ✔'].join('\n'),
 	);
 });
 
-test('does not crash when focusing next on unmounted children', async t => {
+test('does not crash when focusing next on unmounted children', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -438,10 +586,10 @@ test('does not crash when focusing next on unmounted children', async t => {
 	rerender(<Test focusNext unmountChildren />);
 	await delay(50);
 
-	t.is((stdout.write as any).lastCall.args[0], '');
+	t.assert.strictEqual((stdout.write as any).lastCall.args[0], '');
 });
 
-test('does not crash when focusing previous on unmounted children', async t => {
+test('does not crash when focusing previous on unmounted children', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	const {rerender} = render(<Test autoFocus />, {
@@ -454,10 +602,10 @@ test('does not crash when focusing previous on unmounted children', async t => {
 	rerender(<Test focusPrevious unmountChildren />);
 	await delay(50);
 
-	t.is((stdout.write as any).lastCall.args[0], '');
+	t.assert.strictEqual((stdout.write as any).lastCall.args[0], '');
 });
 
-test('focuses first non-disabled component', async t => {
+test('focuses first non-disabled component', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus disableFirst disableSecond />, {
@@ -468,13 +616,43 @@ test('focuses first non-disabled component', async t => {
 
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third ✔'].join('\n'),
 	);
 });
 
-test('skips disabled elements when wrapping around', async t => {
+test('changing autoFocus does not reactivate disabled components', async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+	const {rerender, unmount} = render(<Test disableFirst />, {
+		stdout,
+		stdin,
+		debug: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First\nSecond\nThird');
+
+	rerender(<Test autoFocus disableFirst />);
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔\nThird');
+
+	emitReadable(stdin, '\u{1B}[Z');
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First\nSecond\nThird ✔');
+
+	rerender(<Test disableFirst />);
+	await delay(50);
+	emitReadable(stdin, '\t');
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔\nThird');
+});
+
+test('skips disabled elements when wrapping around', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus disableFirst />, {
@@ -489,13 +667,13 @@ test('skips disabled elements when wrapping around', async t => {
 	emitReadable(stdin, '\t');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second ✔', 'Third'].join('\n'),
 	);
 });
 
-test('skips disabled elements when wrapping around from the front', async t => {
+test('skips disabled elements when wrapping around from the front', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	render(<Test autoFocus disableThird />, {
@@ -505,10 +683,10 @@ test('skips disabled elements when wrapping around from the front', async t => {
 	});
 
 	await delay(50);
-	emitReadable(stdin, '\u001B[Z');
+	emitReadable(stdin, '\u{1B}[Z');
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second ✔', 'Third'].join('\n'),
 	);
@@ -517,10 +695,9 @@ test('skips disabled elements when wrapping around from the front', async t => {
 // Concurrent mode tests
 // Note: Focus tests with stdin interaction are complex to migrate.
 // These tests verify basic concurrent rendering with focus components.
-test('focus component renders in concurrent mode', async t => {
+test('focus component renders in concurrent mode', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
-	const {act} = await import('react');
 
 	await act(async () => {
 		render(<Test />, {
@@ -533,16 +710,15 @@ test('focus component renders in concurrent mode', async t => {
 
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First', 'Second', 'Third'].join('\n'),
 	);
 });
 
-test('focus component with autoFocus renders in concurrent mode', async t => {
+test('focus component with autoFocus renders in concurrent mode', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
-	const {act} = await import('react');
 
 	await act(async () => {
 		render(<Test autoFocus />, {
@@ -555,7 +731,7 @@ test('focus component with autoFocus renders in concurrent mode', async t => {
 
 	await delay(50);
 
-	t.is(
+	t.assert.strictEqual(
 		(stdout.write as any).lastCall.args[0],
 		['First ✔', 'Second', 'Third'].join('\n'),
 	);
@@ -565,12 +741,14 @@ function ItemWithId({
 	label,
 	id,
 	autoFocus = false,
+	isActive = true,
 }: {
 	readonly label: string;
 	readonly id: string;
 	readonly autoFocus?: boolean;
+	readonly isActive?: boolean;
 }) {
-	const {isFocused} = useFocus({id, autoFocus});
+	const {isFocused} = useFocus({id, autoFocus, isActive});
 	return (
 		<Text>
 			{label} {isFocused ? '✔' : null}
@@ -588,7 +766,7 @@ function ActiveIdReader({
 	return null;
 }
 
-test('activeId from useFocusManager reflects currently focused component', async t => {
+test('activeId from useFocusManager reflects currently focused component', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	let capturedActiveId: string | undefined;
@@ -607,18 +785,18 @@ test('activeId from useFocusManager reflects currently focused component', async
 	);
 
 	await delay(50);
-	t.is(capturedActiveId, undefined);
+	t.assert.strictEqual(capturedActiveId, undefined);
 
 	emitReadable(stdin, '\t');
 	await delay(50);
-	t.is(capturedActiveId, 'first');
+	t.assert.strictEqual(capturedActiveId, 'first');
 
 	emitReadable(stdin, '\t');
 	await delay(50);
-	t.is(capturedActiveId, 'second');
+	t.assert.strictEqual(capturedActiveId, 'second');
 });
 
-test('activeId resets to undefined on Esc', async t => {
+test('activeId resets to undefined on Esc', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	let capturedActiveId: string | undefined;
@@ -638,14 +816,14 @@ test('activeId resets to undefined on Esc', async t => {
 	await delay(50);
 	emitReadable(stdin, '\t');
 	await delay(50);
-	t.is(capturedActiveId, 'first');
+	t.assert.strictEqual(capturedActiveId, 'first');
 
-	emitReadable(stdin, '\u001B');
+	emitReadable(stdin, '\u{1B}');
 	await delay(50);
-	t.is(capturedActiveId, undefined);
+	t.assert.strictEqual(capturedActiveId, undefined);
 });
 
-test('activeId is set immediately when component uses autoFocus', async t => {
+test('activeId is set immediately when component uses autoFocus', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	let capturedActiveId: string | undefined;
@@ -664,10 +842,10 @@ test('activeId is set immediately when component uses autoFocus', async t => {
 	);
 
 	await delay(50);
-	t.is(capturedActiveId, 'first');
+	t.assert.strictEqual(capturedActiveId, 'first');
 });
 
-test('activeId updates when focus is changed programmatically', async t => {
+test('activeId updates when focus is changed programmatically', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	let capturedActiveId: string | undefined;
@@ -694,18 +872,53 @@ test('activeId updates when focus is changed programmatically', async t => {
 	);
 
 	await delay(50);
-	t.is(capturedActiveId, undefined);
+	t.assert.strictEqual(capturedActiveId, undefined);
 
 	capturedFocus!('second');
 	await delay(50);
-	t.is(capturedActiveId, 'second');
+	t.assert.strictEqual(capturedActiveId, 'second');
 
 	capturedFocus!('first');
 	await delay(50);
-	t.is(capturedActiveId, 'first');
+	t.assert.strictEqual(capturedActiveId, 'first');
 });
 
-test('activeId resets to undefined when focused component unmounts', async t => {
+test('programmatic focus skips inactive components until they are re-enabled', async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+	let focus: (id: string) => void;
+
+	function Example({isActive = false}: {readonly isActive?: boolean}) {
+		({focus} = useFocusManager());
+
+		return (
+			<Box flexDirection="column">
+				<ItemWithId autoFocus label="First" id="first" />
+				<ItemWithId label="Second" id="second" isActive={isActive} />
+			</Box>
+		);
+	}
+
+	const {rerender, unmount} = render(<Example />, {stdout, stdin, debug: true});
+	t.after(() => {
+		unmount();
+	});
+
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First ✔\nSecond');
+
+	focus!('second');
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First ✔\nSecond');
+
+	rerender(<Example isActive />);
+	await delay(50);
+	focus!('second');
+	await delay(50);
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔');
+});
+
+test('activeId resets to undefined when focused component unmounts', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
 	let capturedActiveId: string | undefined;
@@ -724,7 +937,7 @@ test('activeId resets to undefined when focused component unmounts', async t => 
 	);
 
 	await delay(50);
-	t.is(capturedActiveId, 'first');
+	t.assert.strictEqual(capturedActiveId, 'first');
 
 	rerender(
 		<Box flexDirection="column">
@@ -738,5 +951,5 @@ test('activeId resets to undefined when focused component unmounts', async t => 
 	);
 
 	await delay(50);
-	t.is(capturedActiveId, undefined);
+	t.assert.strictEqual(capturedActiveId, undefined);
 });

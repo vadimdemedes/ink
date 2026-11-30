@@ -23,6 +23,16 @@ function UserInput({test}: {readonly test: string | undefined}) {
 	}, [test]);
 
 	useInput((input, key) => {
+		if (test === 'ctrlSpace' && input === ' ' && key.ctrl && !key.meta) {
+			exit();
+			return;
+		}
+
+		if (test === 'ctrlPunctuation' && input === '_' && key.ctrl && !key.meta) {
+			exit();
+			return;
+		}
+
 		if (test === 'rapidArrowsEnter') {
 			if (key.downArrow) {
 				rapidDownArrowCountRef.current++;
@@ -58,6 +68,11 @@ function UserInput({test}: {readonly test: string | undefined}) {
 			return;
 		}
 
+		if (test === 'batchedReturns' && input === '\r' && key.return) {
+			exit();
+			return;
+		}
+
 		if (test === 'pastedCarriageReturn' && input === '\rtest') {
 			exit();
 			return;
@@ -89,6 +104,11 @@ function UserInput({test}: {readonly test: string | undefined}) {
 		}
 
 		if (test === 'meta' && input === 'm' && key.meta) {
+			exit();
+			return;
+		}
+
+		if (test === 'ctrlMeta' && input === 'b' && key.ctrl && key.meta) {
 			exit();
 			return;
 		}
@@ -198,6 +218,17 @@ function UserInput({test}: {readonly test: string | undefined}) {
 			return;
 		}
 
+		if (
+			test === 'metaTab' &&
+			input === '' &&
+			key.tab &&
+			key.meta &&
+			!key.ctrl
+		) {
+			exit();
+			return;
+		}
+
 		if (test === 'backspace' && input === '' && key.backspace) {
 			exit();
 			return;
@@ -223,7 +254,7 @@ function UserInput({test}: {readonly test: string | undefined}) {
 			return;
 		}
 
-		if (test === 'unmappedCtrlSequence' && input === '' && key.ctrl) {
+		if (test === 'unmappedCtrlSequence' && input === 'q') {
 			exit();
 			return;
 		}

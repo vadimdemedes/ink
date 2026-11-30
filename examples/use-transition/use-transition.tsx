@@ -1,6 +1,13 @@
 import React, {useState, useMemo, useTransition} from 'react';
 import {render, Box, Text, useInput} from '../../src/index.js';
 
+const segmenter = new Intl.Segmenter(undefined, {granularity: 'grapheme'});
+
+function deleteLastGrapheme(text: string): string {
+	const lastGrapheme = segmenter.segment(text).containing(text.length - 1);
+	return text.slice(0, lastGrapheme?.index ?? 0);
+}
+
 // Generate a large list of items for demonstration
 function generateItems(filter: string): string[] {
 	const allItems: string[] = [];
@@ -10,7 +17,7 @@ function generateItems(filter: string): string[] {
 		);
 	}
 
-	if (!filter) {
+	if (filter === '') {
 		return allItems.slice(0, 10);
 	}
 
@@ -41,11 +48,11 @@ function SearchApp() {
 	// Handle keyboard input
 	useInput((input, key) => {
 		if (key.backspace || key.delete) {
-			setQuery(previousQuery => previousQuery.slice(0, -1));
+			setQuery(deleteLastGrapheme);
 			startTransition(() => {
-				setDeferredQuery(previousQuery => previousQuery.slice(0, -1));
+				setDeferredQuery(deleteLastGrapheme);
 			});
-		} else if (input && !key.ctrl && !key.meta) {
+		} else if (input !== '' && !key.ctrl && !key.meta && !key.return) {
 			setQuery(previousQuery => previousQuery + input);
 			// Wrap the expensive update in a transition
 			startTransition(() => {
@@ -66,14 +73,17 @@ function SearchApp() {
 
 			<Box>
 				<Text>Search: </Text>
-				<Text color="cyan">{query || '(type something)'}</Text>
+				<Text color="cyan">{query === '' ? '(type something)' : query}</Text>
 				{isPending ? <Text color="yellow"> (updating...)</Text> : null}
 			</Box>
 
 			<Box marginTop={1} flexDirection="column">
 				<Text bold>
 					Results{' '}
-					{deferredQuery ? `for "${deferredQuery}"` : '(showing first 10)'}:
+					{deferredQuery === ''
+						? '(showing first 10)'
+						: `for "${deferredQuery}"`}
+					:
 				</Text>
 				{filteredItems.length === 0 ? (
 					<Text dimColor> No items found</Text>

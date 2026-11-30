@@ -157,7 +157,7 @@ _(PRs welcome. Append new entries at the end. Repos must have 100+ stars and sho
   - [`useWindowSize`](#usewindowsize)
   - [`useFocus`](#usefocusoptions)
   - [`useFocusManager`](#usefocusmanager)
-  - [`useCursor`](#usecursor)
+  - [`useCursor`](#usecursoroptions)
   - [`useAnimation`](#useanimationoptions)
 - [API](#api)
 - [Testing](#testing)
@@ -1030,6 +1030,71 @@ Default: `visible`
 
 A shortcut for setting `overflowX` and `overflowY` at the same time.
 
+##### contentOffsetX
+
+Type: `number`\
+Default: `0`
+
+Horizontal offset applied to the element's children, in columns. Children are shifted left by this amount. Combine with `overflow="hidden"` to build scrollable views.
+
+Offsets are terminal cell coordinates, so fractional values are truncated toward zero and non-finite values are treated as `0`.
+
+##### contentOffsetY
+
+Type: `number`\
+Default: `0`
+
+Vertical offset applied to the element's children, in rows. Children are shifted up by this amount. Combine with `overflow="hidden"` to build scrollable views.
+
+Offsets are terminal cell coordinates, so fractional values are truncated toward zero and non-finite values are treated as `0`.
+
+When an offset splits a wide character, such as CJK, the hidden half still owns a terminal cell and is rendered as a blank so the columns after it stay aligned. Styling of that blank is best-effort: the split character's inline background or color is not carried over to it.
+
+```jsx
+import {useState, useRef} from 'react';
+import {Box, useInput, useBoxMetrics} from 'ink';
+
+const ScrollView = ({height, children}) => {
+	const ref = useRef(null);
+	const contentRef = useRef(null);
+	const {clientHeight} = useBoxMetrics(ref);
+	const content = useBoxMetrics(contentRef);
+	const [requestedScrollTop, setRequestedScrollTop] = useState(0);
+	const maxScrollTop = Math.max(0, content.height - clientHeight);
+	// Clamp on every render, since the maximum shrinks when the content gets
+	// shorter or the terminal gets taller.
+	const scrollTop = Math.min(requestedScrollTop, maxScrollTop);
+
+	useInput((input, key) => {
+		if (key.upArrow) {
+			setRequestedScrollTop(Math.max(0, scrollTop - 1));
+		}
+
+		if (key.downArrow) {
+			setRequestedScrollTop(Math.min(maxScrollTop, scrollTop + 1));
+		}
+	});
+
+	return (
+		<Box
+			ref={ref}
+			height={height}
+			overflow="hidden"
+			contentOffsetY={scrollTop}
+			flexDirection="column"
+		>
+			<Box ref={contentRef} flexDirection="column" flexShrink={0}>
+				{children}
+			</Box>
+		</Box>
+	);
+};
+```
+
+Note: put any padding on the content wrapper rather than the viewport. `clientHeight` excludes borders but not padding, so a padded viewport reports more room than its content actually gets and `content.height - clientHeight` comes out one row short per padded edge, leaving the last row unreachable.
+
+Note: wrap the content in a `flexShrink={0}` container so it keeps its natural height. Without it, Yoga squeezes the children into the fixed-height viewport and the content is never taller than the viewport, leaving nothing to scroll. Measuring that wrapper with its own `useBoxMetrics` ref is what gives you the scroll bounds, since the viewport only knows its own size.
+
 #### Borders
 
 ##### borderStyle
@@ -1426,7 +1491,7 @@ render(<Example />);
 
 Output:
 
-```
+```text
 Hello
 World
 ```
@@ -1668,7 +1733,10 @@ A React hook that returns `void` and handles user input.
 It's a more convenient alternative to using `useStdin` and listening for `data` events.
 The callback you pass to `useInput` is called for each character when the user enters any input.
 However, if the user pastes text and it's more than one character, the callback will be called only once, and the whole string will be passed as `input`.
+A paste that contains only control characters, such as line breaks or tabs, can't be told apart from key presses, so the callback is called once for each character.
 You can find a full example of using `useInput` at [examples/use-input](examples/use-input/use-input.tsx).
+
+Terminal replies and mouse reports that don't map to a key are not passed to the callback. Legacy mouse reports (mouse tracking without SGR mode) are only dropped on a best-effort basis, because their raw coordinate bytes can decode ambiguously. If your app enables mouse tracking, enable SGR mode (`\u001B[?1006h`) as well.
 
 ```jsx
 import {useInput} from 'ink';
@@ -1960,7 +2028,7 @@ Type: `Function`
 
 Temporarily hands the terminal over to a child process (such as `$EDITOR`, `less`, or `fzf`), then restores Ink's terminal state and forces a full redraw.
 
-While suspended, Ink stops writing output, stops consuming input, and restores the terminal modes the child expects (raw mode off, cursor visible, bracketed paste off, alternate screen exited, kitty keyboard protocol off). When the suspension ends, Ink reapplies its own terminal state and repaints from scratch.
+While suspended, Ink stops writing output, stops consuming input, and restores the terminal modes the child expects (raw mode off, cursor visible, bracketed paste off, alternate screen exited, kitty keyboard protocol off). When the suspension ends, Ink reapplies its own terminal state and repaints from scratch. `<Static>` items added while suspended are written at that point.
 
 ##### callback
 
@@ -2168,13 +2236,25 @@ Element height.
 
 Type: `number`
 
-Distance from the left edge of the parent.
+Distance from the left edge of the parent. These are layout coordinates and do not include any `contentOffsetX`/`contentOffsetY` applied by an ancestor, so hit-testing inside a scrolled container has to subtract those offsets too.
 
 #### top
 
 Type: `number`
 
-Distance from the top edge of the parent.
+Distance from the top edge of the parent. These are layout coordinates and do not include any `contentOffsetX`/`contentOffsetY` applied by an ancestor, so hit-testing inside a scrolled container has to subtract those offsets too.
+
+#### clientWidth
+
+Type: `number`
+
+Element width excluding borders.
+
+#### clientHeight
+
+Type: `number`
+
+Element height excluding borders.
 
 #### hasMeasured
 
@@ -2183,7 +2263,7 @@ Type: `boolean`
 Whether the currently tracked element has been measured.
 
 > [!NOTE]
-> The hook returns `{width: 0, height: 0, left: 0, top: 0}` until the first layout pass completes. It also returns zeros when the tracked ref is detached.
+> The hook returns zeros for all metrics until the first layout pass completes. It also returns zeros when the tracked ref is detached.
 
 ### useStderr()
 
@@ -2271,7 +2351,7 @@ Number of rows (vertical character cells).
 
 A React hook that returns focus state and focus controls for the current component.
 A component that uses the `useFocus` hook becomes "focusable" to Ink, so when the user presses <kbd>Tab</kbd>, Ink will switch focus to this component.
-If there are multiple components that execute the `useFocus` hook, focus will be given to them in the order in which these components are rendered.
+If there are multiple components that execute the `useFocus` hook, focus will be given to them in registration order. Reordering keyed components does not change their registration order.
 This hook returns an object with an `isFocused` boolean property, which determines whether this component is focused.
 
 #### options
@@ -2296,7 +2376,7 @@ This is useful for inputs that are temporarily disabled.
 Type: `string`\
 Required: `false`
 
-Set a component's focus ID, which can be used to programmatically focus the component. This is useful for large interfaces with many focusable elements to avoid having to cycle through all of them.
+Set a component's focus ID, which can be used to programmatically focus the component. This is useful for large interfaces with many focusable elements to avoid having to cycle through all of them. The ID must be unique among focusable components.
 
 ```jsx
 import {render, useFocus, Text} from 'ink';
@@ -2446,9 +2526,8 @@ const Example = () => {
 
 ### useCursor(options?)
 
-A React hook that declaratively controls the terminal cursor. Each render redeclares the cursor state for that frame; when the component unmounts, the cursor state is released so the terminal returns to its previous appearance.
-
-This is essential for IME (Input Method Editor) support, where the composing character is displayed at the cursor location, and useful for vim-style editors that switch the cursor shape between modes.
+A React hook that controls the terminal cursor after each render.
+This is essential for IME (Input Method Editor) support, where the composing character is displayed at the cursor location, and useful for modal input, like a vim-style editor that switches between a block and a bar cursor.
 
 ```jsx
 import {useState} from 'react';
@@ -2459,7 +2538,10 @@ const TextInput = () => {
 	const [text, setText] = useState('');
 
 	const prompt = '> ';
-	useCursor({position: {x: stringWidth(prompt + text), y: 1}});
+	useCursor({
+		position: {x: stringWidth(prompt + text), y: 1},
+		shape: 'bar',
+	});
 
 	return (
 		<Box flexDirection="column">
@@ -2473,17 +2555,19 @@ const TextInput = () => {
 };
 ```
 
-#### options
-
-Type: `object | undefined`
+Pass the cursor state on every render. When the component unmounts, the cursor is hidden and the terminal's own cursor shape is restored.
 
 See full examples at [examples/cursor-ime](examples/cursor-ime/cursor-ime.tsx) and [examples/input-area-vim](examples/input-area-vim/input-area-vim.tsx).
+
+#### options
+
+Type: `object`
 
 ##### position
 
 Type: `object | undefined`
 
-Cursor position relative to the Ink output. Omit (or pass `undefined`) to hide the cursor.
+Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to hide the cursor, unless a position was set with [`setCursorPosition()`](#setcursorpositionposition).
 
 Use [`string-width`](https://github.com/sindresorhus/string-width) to calculate `x` for strings containing wide characters (CJK, emoji).
 
@@ -2504,7 +2588,18 @@ Row position from the top of the Ink output (0 = first line).
 Type: `string | undefined`\
 Values: `'block'`, `'bar'`, `'underline'`, `'blinking-block'`, `'blinking-bar'`, `'blinking-underline'`, `'default'`
 
-Cursor shape, set via DECSCUSR (`CSI Ps SP q`). Pass `'default'` to actively restore the terminal's user-configured shape, or omit (or pass `undefined`) to leave the current shape unchanged.
+Cursor shape. Pass `'default'` to switch to the terminal's own shape. Omit it to keep the terminal's own shape. When the component unmounts or stops passing `shape`, the terminal's own shape is restored.
+
+Terminals that don't support changing the cursor shape ignore it.
+
+#### setCursorPosition(position)
+
+`useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to hide the cursor.
+
+```jsx
+const {setCursorPosition} = useCursor();
+setCursorPosition({x: stringWidth(prompt + text), y: 1});
+```
 
 ### useIsScreenReaderEnabled()
 
@@ -2684,6 +2779,8 @@ Default: `false`
 
 Enable incremental rendering mode which only updates changed lines instead of redrawing the entire output.
 This can reduce flickering and improve performance for frequently updating UIs.
+On changed lines, unchanged prefixes are also skipped when safe, preserving styles and grapheme boundaries.
+Lines containing unsupported terminal controls fall back to whole-line updates.
 
 ###### concurrent
 
@@ -2774,9 +2871,11 @@ render(<MyApp />, {
 Type: `'auto' | 'enabled' | 'disabled'`\
 Default: `'auto'`
 
-- `'auto'`: Detect terminal support using a heuristic precheck (known terminals like kitty, WezTerm, Ghostty) followed by a protocol query confirmation (`CSI ? u`). The protocol is only enabled if the terminal responds to the query within a short timeout.
-- `'enabled'`: Force enable the protocol. Both stdin and stdout must be TTYs.
+- `'auto'`: Query interactive TTY terminals for support (`CSI ? u`) once an input hook such as `useInput` enables raw mode, so the reply is read by Ink instead of echoed. The protocol is enabled when Ink's input handler receives a response within 200 milliseconds. Pending detection is canceled when the terminal is suspended.
+- `'enabled'`: Force enable the protocol without querying for support. Both stdin and stdout must be TTYs.
 - `'disabled'`: Never enable the protocol.
+
+The protocol is only active while raw mode is on, which means while a [`useInput`](#useinputinputhandler-options), [`usePaste`](#usepastehandler-options) or [`useFocus`](#usefocusoptions) hook is active or after `setRawMode(true)` from [`useStdin`](#usestdin). Ink pushes the flags when raw mode is enabled and pops them when it is disabled, in `'enabled'` mode too. Without raw mode nothing reads the key sequences, and a terminal with the protocol active sends `Ctrl+C` as an escape sequence instead of raising `SIGINT`. Raw mode that is set on stdin directly, without Ink's `setRawMode`, does not activate the protocol.
 
 **kittyKeyboard.flags**
 
@@ -2789,16 +2888,17 @@ Available flags:
 
 - `'disambiguateEscapeCodes'` - Disambiguate escape codes
 - `'reportEventTypes'` - Report key press, repeat, and release events
-- `'reportAlternateKeys'` - Report alternate key encodings
+- `'reportAlternateKeys'` - Report alternate key encodings. Ink accepts these sequences but does not expose alternate keys. Without associated text, `useInput` uses the primary key as its input fallback.
 - `'reportAllKeysAsEscapeCodes'` - Report all keys as escape codes
-- `'reportAssociatedText'` - Report associated text with key events
+- `'reportAssociatedText'` - Report associated text with key events. Automatically enables `reportAllKeysAsEscapeCodes`.
 
 **Behavior notes**
 
 When the kitty keyboard protocol is enabled, input handling changes in several ways:
 
-- **Non-printable keys produce empty input.** Keys like function keys (F1-F35), modifier-only keys (Shift, Control, Super), media keys, Caps Lock, Print Screen, and similar keys will not produce any text in the `input` parameter of `useInput`. They can still be detected via the `key` object properties.
-- **Ctrl+letter shortcuts work as expected.** When the terminal sends `Ctrl+letter` as codepoint 1-26 (the kitty CSI-u alternate form), `input` is set to the letter name (e.g. `'c'` for `Ctrl+C`) and `key.ctrl` is `true`. This ensures `exitOnCtrlC` and custom `Ctrl+letter` handlers continue to work regardless of which codepoint form the terminal uses.
+- **Non-printable keys produce empty input.** Navigation and editing keys retain their supported `key` properties, such as `key.upArrow` and `key.delete`. Other functional keys, including F1-F35, modifier-only keys, media keys, Caps Lock, and Print Screen, are not individually exposed through the `key` object.
+- **Ctrl+letter shortcuts work as expected.** The terminal sends the unshifted letter codepoint with the Ctrl modifier. For example, `Ctrl+C` produces `input === 'c'` and `key.ctrl === true`.
+- **Text and key identity differ.** Enable `reportAssociatedText` when using `reportAllKeysAsEscapeCodes` to receive composed and shifted text in `input`. Without associated text, `input` falls back to the primary unshifted key. Alternate shifted and base-layout keys are not exposed or used for shortcut matching.
 - **Key disambiguation.** The protocol allows the terminal to distinguish between keys that normally produce the same escape sequence. For example:
   - `Ctrl+I` vs `Tab` - without the protocol, both produce the same byte (`\x09`). With the protocol, they are reported as distinct keys.
   - `Shift+Enter` vs `Enter` - the shift modifier is correctly reported.
@@ -2827,7 +2927,8 @@ console.log(output);
 
 **Notes:**
 
-- Terminal-specific hooks (`useInput`, `useStdin`, `useStdout`, `useStderr`, `useWindowSize`, `useApp`, `useFocus`, `useFocusManager`) return default no-op values since there is no terminal session. They will not throw, but they will not function as in a live terminal.
+- Terminal-specific hooks (`useInput`, `useStdin`, `useStdout`, `useStderr`, `useApp`, `useFocus`, `useFocusManager`) return default no-op values since there is no terminal session. They will not throw, but they will not function as in a live terminal.
+- `useWindowSize` reports the virtual terminal size: `columns` from the option and 24 rows.
 - `useEffect` callbacks will execute during rendering (due to synchronous rendering mode), but state updates they trigger will not affect the returned output, which reflects the initial render.
 - `useLayoutEffect` callbacks fire synchronously during commit, so state updates they trigger **will** be reflected in the output.
 - The `<Static>` component is supported — its output is prepended to the dynamic output.
@@ -2933,12 +3034,15 @@ clear();
 
 #### measureElement(ref)
 
-Measure the dimensions of a particular `<Box>` element.
-Returns an object with `width` and `height` properties.
-This function is useful when your component needs to know the amount of available space it has. You can use it when you need to change the layout based on the length of its content.
+Measure the layout metrics of a particular `<Box>` element.
+Returns an object with `x`, `y`, `width`, `height`, `clientWidth` and `clientHeight` properties.
+
+`x` and `y` are the element's position within the live layout region, computed by walking up the layout tree. These are layout-tree coordinates, not terminal viewport coordinates. To compare them with mouse events, convert the event coordinates using the live region's viewport position. This is necessary even in alternate-screen mode when output, such as `<Static>` content, appears above the live region. These are layout coordinates and do not include any `contentOffsetX`/`contentOffsetY` applied by an ancestor, so hit-testing inside a scrolled container has to subtract those offsets too.
+
+`clientWidth` and `clientHeight` are the element's dimensions excluding borders, which is the amount of space its content can occupy. To build a scrollable view, measure the content wrapper separately and clamp the offset with `content.height - viewport.clientHeight`, together with the `contentOffsetX`/`contentOffsetY` props. That bound assumes an unpadded viewport, since `clientWidth`/`clientHeight` exclude borders but not padding; put padding on the content wrapper instead.
 
 > [!NOTE]
-> `measureElement()` returns `{width: 0, height: 0}` when called during render (before layout is calculated). Call it from post-render code, such as `useEffect`, `useLayoutEffect`, input handlers, or timer callbacks. When content changes, pass the relevant dependency to your effect so it re-measures after each update.
+> `measureElement()` returns zeros for all properties when called during render (before layout is calculated). Call it from post-render code, such as `useEffect`, `useLayoutEffect`, input handlers, or timer callbacks. When content changes, pass the relevant dependency to your effect so it re-measures after each update.
 
 ##### ref
 
@@ -2954,8 +3058,8 @@ const Example = () => {
 	const ref = useRef();
 
 	useEffect(() => {
-		const {width, height} = measureElement(ref.current);
-		// width = 100, height = 1
+		const {x, y, width, height} = measureElement(ref.current);
+		// x = 0, y = 0, width = 100, height = 1
 	}, []);
 
 	return (
@@ -3034,7 +3138,7 @@ For example, for this code:
 
 Ink will generate the following output for screen readers:
 
-```
+```text
 (checked) checkbox: Accept terms and conditions
 ```
 

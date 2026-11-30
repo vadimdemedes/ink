@@ -1,20 +1,25 @@
 import process from 'node:process';
-import createReconciler, {type ReactContext} from 'react-reconciler';
+import createReconciler, {
+	type HostConfig as ReconcilerHostConfig,
+	type ReactContext,
+} from 'react-reconciler';
 import {
 	DefaultEventPriority,
 	NoEventPriority,
 } from 'react-reconciler/constants.js';
-import * as Scheduler from 'scheduler';
-import Yoga, {type Node as YogaNode} from 'yoga-layout';
 import {createContext, version as reactVersion} from 'react';
 import {
 	createTextNode,
 	appendChildNode,
 	insertBeforeNode,
 	removeChildNode,
+	freeYogaSubtree,
+	validateStyle,
 	emitLayoutListeners,
+	setTransform,
 	setStyle,
 	setTextNodeValue,
+	setNodeHidden,
 	createNode,
 	setAttribute,
 	type DOMNodeAttribute,
@@ -24,6 +29,8 @@ import {
 } from './dom.js';
 import applyStyles, {type Styles} from './styles.js';
 import {type OutputTransformer} from './render-node-to-output.js';
+
+let connectToDevToolsIfLoaded: (() => () => void) | undefined;
 
 // We need to conditionally perform devtools connection to avoid
 // accidentally breaking other third-party code.
@@ -39,13 +46,20 @@ if (process.env['DEV'] === 'true') {
 	} catch {}
 
 	if (isDevtoolsInstalled) {
-		await import('./devtools.js');
+		({connectToDevTools: connectToDevToolsIfLoaded} =
+			await import('./devtools.js'));
 	}
 }
 
+// Set when DEV is on and `react-devtools-core` is installed.
+export const connectToDevTools = connectToDevToolsIfLoaded;
+
 type AnyObject = Record<string, unknown>;
 
-const diff = (before: AnyObject, after: AnyObject): AnyObject | undefined => {
+const diff = (
+	before: AnyObject | undefined,
+	after: AnyObject | undefined,
+): AnyObject | undefined => {
 	if (before === after) {
 		return;
 	}
@@ -55,32 +69,95 @@ const diff = (before: AnyObject, after: AnyObject): AnyObject | undefined => {
 	}
 
 	const changed: AnyObject = {};
-	let isChanged = false;
+	let hasChanges = false;
 
 	for (const key of Object.keys(before)) {
 		const isDeleted = after ? !Object.hasOwn(after, key) : true;
 
-		if (isDeleted) {
-			changed[key] = undefined;
-			isChanged = true;
+		if (!isDeleted) {
+			continue;
 		}
+
+		changed[key] = undefined;
+		hasChanges = true;
 	}
 
 	if (after) {
-		for (const key of Object.keys(after)) {
-			if (after[key] !== before[key]) {
-				changed[key] = after[key];
-				isChanged = true;
+		for (const [key, value] of Object.entries(after)) {
+			if (value === before[key]) {
+				continue;
 			}
+
+			changed[key] = value;
+			hasChanges = true;
 		}
 	}
 
-	return isChanged ? changed : undefined;
+	return hasChanges ? changed : undefined;
 };
 
-const cleanupYogaNode = (node?: YogaNode): void => {
-	node?.unsetMeasureFunc();
-	node?.freeRecursive();
+const findRootNode = (node: DOMElement): DOMElement | undefined => {
+	let current: DOMElement | undefined = node;
+
+	while (current) {
+		if (current.nodeName === 'ink-root') {
+			return current;
+		}
+
+		current = current.parentNode;
+	}
+
+	return undefined;
+};
+
+/**
+Clear the root's cached `staticNode` when the node it points at is being removed as part of a larger subtree.
+
+The previous identity check (`staticNode === removeNode`) only caught direct removal of the `<Static>` element. When an *ancestor* of `<Static>` is removed, the stale `staticNode` reference survives and the next render would replay stale static output (and, before `freeYogaSubtree`, trap on freed WASM memory, see QwenLM/qwen-code#6820).
+
+The owning root is derived from the host parent passed to the removal hook, not a module-level global, so instances with separate stdout streams don't clobber each other's pointers.
+*/
+const clearStaticNodeIfContained = (
+	rootNode: DOMElement | undefined,
+	removedNode: DOMElement | TextNode,
+): void => {
+	if (!rootNode?.staticNode) {
+		return;
+	}
+
+	// Walk up from staticNode to see if removedNode is an ancestor.
+	let current: DOMElement | undefined = rootNode.staticNode;
+
+	while (current) {
+		if (current === removedNode) {
+			// Only clear staticNode, not previousStaticNode. The inequality
+			// (undefined !== previousStaticNode) triggers onStaticChange in
+			// resetAfterCommit, which resets the accumulated static output.
+			rootNode.staticNode = undefined;
+			return;
+		}
+
+		current = current.parentNode;
+	}
+};
+
+const findStaticNode = (node: DOMElement): DOMElement | undefined => {
+	if (node.internal_static) {
+		return node;
+	}
+
+	for (const child of node.childNodes) {
+		if (child.nodeName === '#text') {
+			continue;
+		}
+
+		const staticNode = findStaticNode(child);
+		if (staticNode) {
+			return staticNode;
+		}
+	}
+
+	return undefined;
 };
 
 type Props = Record<string, unknown>;
@@ -90,8 +167,6 @@ type HostContext = {
 };
 
 let currentUpdatePriority = NoEventPriority;
-
-let currentRootNode: DOMElement | undefined;
 
 async function loadPackageJson() {
 	const fs = await import('node:fs');
@@ -122,10 +197,14 @@ if (process.env['DEV'] === 'true') {
 	try {
 		const loaded = await loadPackageJson();
 		packageInfo = {
-			// eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-			name: loaded.name || packageInfo.name,
-			// eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-			version: loaded.version || packageInfo.version,
+			name:
+				loaded.name === undefined || loaded.name === ''
+					? packageInfo.name
+					: loaded.name,
+			version:
+				loaded.version === undefined || loaded.version === ''
+					? packageInfo.version
+					: loaded.version,
 		};
 	} catch (error) {
 		console.warn(
@@ -135,12 +214,13 @@ if (process.env['DEV'] === 'true') {
 	}
 }
 
-export default createReconciler<
+type HostConfig = ReconcilerHostConfig<
 	ElementNames,
 	Props,
 	DOMElement,
 	DOMElement,
 	TextNode,
+	unknown,
 	DOMElement,
 	unknown,
 	unknown,
@@ -149,23 +229,70 @@ export default createReconciler<
 	unknown,
 	unknown,
 	unknown,
+	unknown,
+	unknown,
+	unknown,
+	unknown,
+	unknown,
 	unknown
->({
+> & {
+	// React 19.3 adds fragment refs before the DefinitelyTyped host config exposes them.
+	// eslint-disable-next-line @typescript-eslint/no-restricted-types -- React uses null for unsupported fragment refs.
+	createFragmentInstance: () => null;
+	// React 19.3 adds view transitions before the DefinitelyTyped host config exposes them.
+	measureInstance: () => undefined;
+	wasInstanceInViewport: () => boolean;
+	hasInstanceChanged: () => boolean;
+	hasInstanceAffectedParent: () => boolean;
+	applyViewTransitionName: () => void;
+	restoreViewTransitionName: () => void;
+	cancelViewTransitionName: () => void;
+	cancelRootViewTransitionName: () => void;
+	restoreRootViewTransitionName: () => void;
+	startViewTransition: (
+		...arguments_: [
+			suspendedState: unknown,
+			rootContainer: unknown,
+			transitionTypes: unknown,
+			mutationCallback: () => void,
+			layoutCallback: () => void,
+			afterMutationCallback: () => void,
+			spawnedWorkCallback: () => void,
+			...rest: unknown[],
+		]
+		// eslint-disable-next-line @typescript-eslint/no-restricted-types -- React uses null for a view transition that did not start.
+	) => null;
+	createViewTransitionInstance: (name: string) => {name: string};
+};
+
+const hostConfig: HostConfig = {
 	getRootHostContext: () => ({
 		isInsideText: false,
 	}),
-	prepareForCommit: () => null,
+	prepareForCommit(rootNode) {
+		rootNode.isCommitInProgress = true;
+		return null;
+	},
 	preparePortalMount: () => null,
 	clearContainer: () => false,
 	resetAfterCommit(rootNode) {
+		// Save the <Static> reference from the committed tree so rendering can access it directly. createInstance also runs for abandoned transitions and must not replace the committed reference.
+		const staticNode = findStaticNode(rootNode);
+		rootNode.staticNode = staticNode;
+		if (staticNode !== rootNode.previousStaticNode) {
+			rootNode.isStaticDirty = true;
+		}
+
 		if (typeof rootNode.onComputeLayout === 'function') {
 			rootNode.onComputeLayout();
 		}
 
+		rootNode.isCommitInProgress = false;
+
 		emitLayoutListeners(rootNode);
 
 		/*
-		Fire `onStaticChange` BEFORE `onImmediateRender` so ink resets accumulated static output before the new instance emits. Without this, items from a replaced/removed <Static> stay in `fullStaticOutput` and get replayed on rewrites.
+		Fire `onStaticChange` BEFORE `onImmediateRender` so ink resets accumulated static output before the new instance emits. Without this, items from a replaced/removed <Static> stay in `fullStaticOutput` (debug mode) and `hasRenderedStaticOutput` stays set, skipping the final unmount render for the new instance.
 		*/
 		if (rootNode.staticNode !== rootNode.previousStaticNode) {
 			rootNode.previousStaticNode = rootNode.staticNode;
@@ -191,19 +318,15 @@ export default createReconciler<
 		}
 	},
 	getChildHostContext(parentHostContext, type) {
-		const previousIsInsideText = parentHostContext.isInsideText;
+		const wasInsideText = parentHostContext.isInsideText;
 		const isInsideText = type === 'ink-text' || type === 'ink-virtual-text';
 
-		if (previousIsInsideText === isInsideText) {
-			return parentHostContext;
-		}
-
-		return {isInsideText};
+		return wasInsideText === isInsideText ? parentHostContext : {isInsideText};
 	},
 	shouldSetTextContent: () => false,
-	createInstance(originalType, newProps, rootNode, hostContext) {
-		if (hostContext.isInsideText && originalType === 'ink-box') {
-			throw new Error(`<Box> can’t be nested inside <Text> component`);
+	createInstance(originalType, newProps, _rootNode, hostContext) {
+		if (originalType === 'ink-box' && hostContext.isInsideText) {
+			throw new Error('<Box> can’t be nested inside <Text> component');
 		}
 
 		const type =
@@ -220,11 +343,7 @@ export default createReconciler<
 
 			if (key === 'style') {
 				setStyle(node, value as Styles);
-
-				if (node.yogaNode) {
-					applyStyles(node.yogaNode, value as Styles);
-				}
-
+				validateStyle(value as Styles);
 				continue;
 			}
 
@@ -234,13 +353,7 @@ export default createReconciler<
 			}
 
 			if (key === 'internal_static') {
-				currentRootNode = rootNode;
 				node.internal_static = true;
-				rootNode.isStaticDirty = true;
-
-				// Save reference to <Static> node to skip traversal of entire
-				// node tree to find it
-				rootNode.staticNode = node;
 				continue;
 			}
 
@@ -267,10 +380,10 @@ export default createReconciler<
 	},
 	getPublicInstance: instance => instance,
 	hideInstance(node) {
-		node.yogaNode?.setDisplay(Yoga.DISPLAY_NONE);
+		setNodeHidden(node, true);
 	},
 	unhideInstance(node) {
-		node.yogaNode?.setDisplay(Yoga.DISPLAY_FLEX);
+		setNodeHidden(node, false);
 	},
 	appendInitialChild: appendChildNode,
 	appendChild: appendChildNode,
@@ -285,11 +398,6 @@ export default createReconciler<
 	// Scheduler integration for concurrent mode
 	supportsMicrotasks: true,
 	scheduleMicrotask: queueMicrotask,
-	// @ts-expect-error @types/react-reconciler is outdated and doesn't include scheduleCallback
-	scheduleCallback: Scheduler.unstable_scheduleCallback,
-	cancelCallback: Scheduler.unstable_cancelCallback,
-	shouldYield: Scheduler.unstable_shouldYield,
-	now: Scheduler.unstable_now,
 	scheduleTimeout: setTimeout,
 	cancelTimeout: clearTimeout,
 	noTimeout: -1,
@@ -297,25 +405,27 @@ export default createReconciler<
 	afterActiveInstanceBlur() {},
 	detachDeletedInstance() {},
 	getInstanceFromNode: () => null,
+	// Fragment refs (React 19.3) have no meaning in a terminal. Returning null makes a `<Fragment ref>` resolve to null instead of crashing inside React, and keeps React from calling the other fragment-instance hooks.
+	createFragmentInstance: () => null,
 	prepareScopeUpdate() {},
 	getInstanceFromScope: () => null,
 	appendChildToContainer: appendChildNode,
 	insertInContainerBefore: insertBeforeNode,
-	removeChildFromContainer(node, removeNode) {
-		removeChildNode(node, removeNode);
-		cleanupYogaNode(removeNode.yogaNode);
+	removeChildFromContainer(node, removedNode) {
+		// `node` is the container, i.e. the root itself. Clear before
+		// removeChildNode breaks the parent chain.
+		clearStaticNodeIfContained(findRootNode(node), removedNode);
 
-		// Only clear staticNode if it still points at the removed node. On key-driven remounts, `createInstance` already registered the new node before this removal fires.
-		if (
-			removeNode.internal_static &&
-			currentRootNode?.staticNode === removeNode
-		) {
-			currentRootNode.staticNode = undefined;
-		}
+		removeChildNode(node, removedNode);
+		freeYogaSubtree(removedNode);
 	},
 	commitUpdate(node, _type, oldProps, newProps) {
-		if (currentRootNode && node.internal_static) {
-			currentRootNode.isStaticDirty = true;
+		if (node.internal_static) {
+			const rootNode = findRootNode(node);
+
+			if (rootNode) {
+				rootNode.isStaticDirty = true;
+			}
 		}
 
 		const props = diff(oldProps, newProps);
@@ -337,7 +447,7 @@ export default createReconciler<
 				}
 
 				if (key === 'internal_transform') {
-					node.internal_transform = value as OutputTransformer;
+					setTransform(node, value as OutputTransformer);
 					continue;
 				}
 
@@ -361,33 +471,30 @@ export default createReconciler<
 	commitTextUpdate(node, _oldText, newText) {
 		setTextNodeValue(node, newText);
 	},
-	removeChild(node, removeNode) {
-		removeChildNode(node, removeNode);
-		cleanupYogaNode(removeNode.yogaNode);
+	removeChild(node, removedNode) {
+		// `node` is the host parent; its chain up to the root is still intact
+		// here, so derive the owning root from it rather than a global.
+		clearStaticNodeIfContained(findRootNode(node), removedNode);
 
-		// Same guard as removeChildFromContainer: only clear if this is still the active static node.
-		if (
-			removeNode.internal_static &&
-			currentRootNode?.staticNode === removeNode
-		) {
-			currentRootNode.staticNode = undefined;
-		}
+		removeChildNode(node, removedNode);
+		freeYogaSubtree(removedNode);
 	},
 	setCurrentUpdatePriority(newPriority: number) {
 		currentUpdatePriority = newPriority;
 	},
 	getCurrentUpdatePriority: () => currentUpdatePriority,
 	resolveUpdatePriority() {
-		if (currentUpdatePriority !== NoEventPriority) {
-			return currentUpdatePriority;
-		}
-
-		return DefaultEventPriority;
+		return currentUpdatePriority === NoEventPriority
+			? DefaultEventPriority
+			: currentUpdatePriority;
 	},
 	maySuspendCommit() {
 		// Return true to enable Suspense resource preloading
 		return true;
 	},
+	// Terminal host instances have no asynchronous resources to wait for on updates.
+	maySuspendCommitOnUpdate: () => false,
+	maySuspendCommitInSyncRender: () => false,
 	// eslint-disable-next-line @typescript-eslint/naming-convention
 	NotPendingTransition: undefined,
 	// eslint-disable-next-line @typescript-eslint/naming-convention
@@ -411,9 +518,44 @@ export default createReconciler<
 	},
 	startSuspendingCommit() {},
 	suspendInstance() {},
+	// Called for every transition-lane render since React 19.3. Ink has no view transitions, so there is never anything to wait for.
+	suspendOnActiveViewTransition() {},
+	// React calls these for a `<ViewTransition>` in any transition-lane commit. Ink has nothing to animate, so no instance is measured or named and the commit runs right away, the way React DOM does in a browser without view transitions.
+	measureInstance: () => undefined,
+	wasInstanceInViewport: () => false,
+	hasInstanceChanged: () => false,
+	hasInstanceAffectedParent: () => false,
+	applyViewTransitionName() {},
+	restoreViewTransitionName() {},
+	cancelViewTransitionName() {},
+	cancelRootViewTransitionName() {},
+	restoreRootViewTransitionName() {},
+	startViewTransition(...arguments_) {
+		const mutationCallback = arguments_[3];
+		const layoutCallback = arguments_[4];
+		const spawnedWorkCallback = arguments_[6];
+		mutationCallback();
+		layoutCallback();
+		spawnedWorkCallback();
+		return null;
+	},
+	createViewTransitionInstance: name => ({name}),
 	waitForCommitToBeReady() {
 		return null;
 	},
+	getSuspendedCommitReason: () => null,
+	extraDevToolsConfig: null,
+	bindToConsole(methodName, args) {
+		// Replay React's captured console calls without browser-specific badge styling.
+		const method: unknown = Reflect.get(console, methodName);
+		return () => {
+			if (typeof method === 'function') {
+				Reflect.apply(method, console, args);
+			}
+		};
+	},
 	rendererPackageName: packageInfo.name,
 	rendererVersion: packageInfo.version,
-});
+};
+
+export default createReconciler(hostConfig);

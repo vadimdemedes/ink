@@ -1,3 +1,4 @@
+import Yoga from 'yoga-layout';
 import renderNodeToOutput, {
 	renderNodeToScreenReaderOutput,
 } from './render-node-to-output.js';
@@ -10,7 +11,69 @@ type Result = {
 	staticOutput: string;
 };
 
-const renderer = (node: DOMElement, isScreenReaderEnabled: boolean): Result => {
+const getVisibleStaticNode = (
+	node: DOMElement | undefined,
+): DOMElement | undefined => {
+	// Static output is rendered separately, so ancestor visibility must be checked explicitly.
+	for (let ancestor = node; ancestor; ancestor = ancestor.parentNode) {
+		if (ancestor.yogaNode?.getDisplay() === Yoga.DISPLAY_NONE) {
+			return undefined;
+		}
+	}
+
+	return node;
+};
+
+// Renders only the `<Static>` output, so it can be collected without rendering the frame.
+export const renderStaticOutput = (
+	node: DOMElement,
+	isScreenReaderEnabled: boolean,
+): string => {
+	const staticNode = node.yogaNode
+		? getVisibleStaticNode(node.staticNode)
+		: undefined;
+
+	if (!staticNode) {
+		return '';
+	}
+
+	if (isScreenReaderEnabled) {
+		const staticOutput = renderNodeToScreenReaderOutput(staticNode, {
+			skipStaticElements: false,
+		});
+
+		return staticOutput === '' ? '' : `${staticOutput}\n`;
+	}
+
+	const {yogaNode} = staticNode;
+	if (!yogaNode) {
+		return '';
+	}
+
+	const staticOutput = new Output({
+		width:
+			yogaNode.getComputedLeft() +
+			yogaNode.getComputedWidth() +
+			yogaNode.getComputedMargin(Yoga.EDGE_RIGHT),
+		height:
+			yogaNode.getComputedTop() +
+			yogaNode.getComputedHeight() +
+			yogaNode.getComputedMargin(Yoga.EDGE_BOTTOM),
+	});
+
+	renderNodeToOutput(staticNode, staticOutput, {
+		skipStaticElements: false,
+	});
+
+	// Newline at the end is needed, because static output doesn't have one, so interactive output will override last line of static output
+	return staticOutput.height > 0 ? `${staticOutput.get().output}\n` : '';
+};
+
+const renderer = (
+	node: DOMElement,
+	isScreenReaderEnabled: boolean,
+	shouldRenderStatic = true,
+): Result => {
 	if (node.yogaNode) {
 		if (isScreenReaderEnabled) {
 			const output = renderNodeToScreenReaderOutput(node, {
@@ -19,18 +82,12 @@ const renderer = (node: DOMElement, isScreenReaderEnabled: boolean): Result => {
 
 			const outputHeight = output === '' ? 0 : output.split('\n').length;
 
-			let staticOutput = '';
-
-			if (node.staticNode) {
-				staticOutput = renderNodeToScreenReaderOutput(node.staticNode, {
-					skipStaticElements: false,
-				});
-			}
-
 			return {
 				output,
 				outputHeight,
-				staticOutput: staticOutput ? `${staticOutput}\n` : '',
+				staticOutput: shouldRenderStatic
+					? renderStaticOutput(node, isScreenReaderEnabled)
+					: '',
 			};
 		}
 
@@ -43,27 +100,15 @@ const renderer = (node: DOMElement, isScreenReaderEnabled: boolean): Result => {
 			skipStaticElements: true,
 		});
 
-		let staticOutput;
-
-		if (node.staticNode?.yogaNode) {
-			staticOutput = new Output({
-				width: node.staticNode.yogaNode.getComputedWidth(),
-				height: node.staticNode.yogaNode.getComputedHeight(),
-			});
-
-			renderNodeToOutput(node.staticNode, staticOutput, {
-				skipStaticElements: false,
-			});
-		}
-
+		const staticOutput = shouldRenderStatic
+			? renderStaticOutput(node, isScreenReaderEnabled)
+			: '';
 		const {output: generatedOutput, height: outputHeight} = output.get();
 
 		return {
 			output: generatedOutput,
 			outputHeight,
-			// Newline at the end is needed, because static output doesn't have one, so
-			// interactive output will override last line of static output
-			staticOutput: staticOutput ? `${staticOutput.get().output}\n` : '',
+			staticOutput,
 		};
 	}
 
