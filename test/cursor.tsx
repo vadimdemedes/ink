@@ -1216,6 +1216,28 @@ test('useCursor: writes no cursor shape when not interactive', async (t: TestCon
 	t.assert.ok(!stdout.getWrites().join('').includes(' q'));
 });
 
+test('useCursor: writes no cursor shape in screen-reader mode', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function App({text}: {readonly text: string}) {
+		useCursor({shape: 'bar'});
+		return <Text>{text}</Text>;
+	}
+
+	const {rerender, unmount, waitUntilRenderFlush} = render(
+		<App text="Hello" />,
+		{stdout, interactive: true, isScreenReaderEnabled: true},
+	);
+	await waitUntilRenderFlush();
+	rerender(<App text="World" />);
+	await waitUntilRenderFlush();
+	unmount();
+
+	const output = stdout.getWrites().join('');
+	t.assert.ok(output.includes('World'));
+	t.assert.ok(!output.includes(' q'));
+});
+
 test('useCursor: hands the terminal over with its own cursor shape and applies the shape again on resume', async (t: TestContext) => {
 	const stdout = createStdout();
 	let suspendTerminal!: ReturnType<typeof useApp>['suspendTerminal'];

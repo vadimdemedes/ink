@@ -380,6 +380,11 @@ export default class Ink {
 	};
 
 	setCursorShape = (shape: CursorShape | undefined): void => {
+		// Screen-reader output uses its own cursor placement, so it doesn't apply the cursor state from `useCursor()`.
+		if (this.isScreenReaderEnabled) {
+			return;
+		}
+
 		this.log.setCursorShape(shape);
 	};
 
