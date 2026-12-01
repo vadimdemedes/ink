@@ -2590,7 +2590,7 @@ Values: `'block'`, `'bar'`, `'underline'`, `'blinking-block'`, `'blinking-bar'`,
 
 Cursor shape. Pass `'default'` to switch to the terminal's own shape. Omit it to leave the shape as it is. If several components pass `shape`, the last one to set it wins. When that component unmounts or stops passing `shape`, or the app exits, the terminal's own shape is restored.
 
-Terminals that don't support changing the cursor shape ignore it. Restoring the terminal's own shape, with `'default'` or on cleanup, is best effort: Ink sends `CSI 0 SP q`, which most terminals treat as their configured shape, but XTerm treats as a blinking block.
+Terminals that don't support changing the cursor shape ignore it. Restoring the terminal's own shape, with `'default'` or on cleanup, is best effort: Ink sends `CSI 0 SP q`, which many terminals treat as their configured shape, but XTerm treats as a blinking block.
 
 #### setCursorPosition(position)
 
