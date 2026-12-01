@@ -459,6 +459,29 @@ test('legacy function, editing, and rxvt modifier key sequences', (t: TestContex
 	}
 });
 
+test('rxvt Ctrl+function key sequences', (t: TestContext) => {
+	for (const [code, name] of [
+		['[11^', 'f1'],
+		['[12^', 'f2'],
+		['[13^', 'f3'],
+		['[14^', 'f4'],
+		['[15^', 'f5'],
+		['[17^', 'f6'],
+		['[18^', 'f7'],
+		['[19^', 'f8'],
+		['[20^', 'f9'],
+		['[21^', 'f10'],
+		['[23^', 'f11'],
+		['[24^', 'f12'],
+	] as const) {
+		t.assert.partialDeepStrictEqual(
+			parseKeypress(`\u{1B}${code}`),
+			{name, shift: false, ctrl: true, meta: false},
+			code,
+		);
+	}
+});
+
 test('legacy xterm modifier parameters set Meta and Ctrl', (t: TestContext) => {
 	t.assert.partialDeepStrictEqual(parseKeypress('\u{1B}O1;9A'), {
 		name: 'up',
