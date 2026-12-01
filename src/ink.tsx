@@ -20,7 +20,11 @@ import {
 	hideCursorEscape,
 	showCursorEscape,
 } from './cursor-helpers.js';
-import logUpdate, {type LogUpdate, type CursorPosition} from './log-update.js';
+import logUpdate, {
+	type LogUpdate,
+	type CursorPosition,
+	type CursorShape,
+} from './log-update.js';
 import {bsu, esu, shouldSynchronize} from './write-synchronized.js';
 import instances from './instances.js';
 import App from './components/App.js';
@@ -268,6 +272,7 @@ export default class Ink {
 	private readonly options: Options;
 	private readonly log: LogUpdate;
 	private cursorPosition: CursorPosition | undefined;
+	private cursorShapeOwner: unknown;
 	private readonly throttledLog:
 		LogUpdate | DebouncedFunc<(output: string) => void>;
 
@@ -373,6 +378,26 @@ export default class Ink {
 	setCursorPosition = (position: CursorPosition | undefined): void => {
 		this.cursorPosition = position;
 		this.log.setCursorPosition(position);
+	};
+
+	setCursorShape = (shape: CursorShape | undefined, owner: unknown): void => {
+		// Screen-reader output uses its own cursor placement, so it doesn't apply the cursor state from `useCursor()`.
+		if (this.isScreenReaderEnabled) {
+			return;
+		}
+
+		// One component owns the shape at a time: the last one to request it. Only that owner can release it, so another component's cleanup, which can run after the new owner's request in the same commit, doesn't reset it.
+		if (shape === undefined) {
+			if (owner !== this.cursorShapeOwner) {
+				return;
+			}
+
+			this.cursorShapeOwner = undefined;
+		} else {
+			this.cursorShapeOwner = owner;
+		}
+
+		this.log.setCursorShape(shape);
 	};
 
 	// Must stay referentially stable across `render()` calls: it feeds into App's
@@ -1284,6 +1309,7 @@ export default class Ink {
 					writeToStdout={this.writeToStdout}
 					writeToStderr={this.writeToStderr}
 					setCursorPosition={this.setCursorPosition}
+					setCursorShape={this.setCursorShape}
 					onExit={this.handleAppExit}
 					onWaitUntilRenderFlush={this.waitUntilRenderFlush}
 					onSuspendTerminal={this.suspendTerminal}

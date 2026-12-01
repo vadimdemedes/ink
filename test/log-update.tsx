@@ -1093,3 +1093,185 @@ test('incremental rendering - render to empty string (full clear vs early exit)'
 	render('\n');
 	t.assert.strictEqual((stdout.write as any).callCount, 2); // No additional write
 });
+
+const cursorShapeEscapes = [
+	{shape: 'default', escape: '\u{1B}[0 q'},
+	{shape: 'blinking-block', escape: '\u{1B}[1 q'},
+	{shape: 'block', escape: '\u{1B}[2 q'},
+	{shape: 'blinking-underline', escape: '\u{1B}[3 q'},
+	{shape: 'underline', escape: '\u{1B}[4 q'},
+	{shape: 'blinking-bar', escape: '\u{1B}[5 q'},
+	{shape: 'bar', escape: '\u{1B}[6 q'},
+] as const;
+
+const resetCursorShape = '\u{1B}[0 q';
+const barCursorShape = '\u{1B}[6 q';
+
+const writesSince = (stdout: any, callCount: number): string[] =>
+	(stdout.write.args as string[][]).slice(callCount).map(args => args[0]!);
+
+for (const {name, incremental} of renderingModes) {
+	for (const {shape, escape} of cursorShapeEscapes) {
+		test(`${name} - writes ${JSON.stringify(escape)} before the frame for shape "${shape}"`, (t: TestContext) => {
+			const {stdout, render} = createRenderForMode(incremental);
+
+			render.setCursorShape(shape);
+			render('Hello\n');
+
+			t.assert.deepStrictEqual(writesSince(stdout, 0), [escape, 'Hello\n']);
+		});
+	}
+
+	test(`${name} - does not write an unchanged cursor shape again`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('bar');
+		render('Hello\n');
+		const callCount = (stdout.write as any).callCount as number;
+
+		render.setCursorShape('bar');
+		render('World\n');
+
+		const writes = writesSince(stdout, callCount);
+		t.assert.strictEqual(writes.length, 1);
+		t.assert.ok(!writes[0]!.includes(barCursorShape));
+	});
+
+	test(`${name} - writes only the cursor shape when only the shape changes`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('block');
+		render('Hello\n');
+		const callCount = (stdout.write as any).callCount as number;
+
+		render.setCursorShape('bar');
+		t.assert.ok(render.willRender('Hello\n'));
+		t.assert.strictEqual(render('Hello\n'), true);
+
+		t.assert.deepStrictEqual(writesSince(stdout, callCount), [barCursorShape]);
+	});
+
+	test(`${name} - restores the terminal's cursor shape when the shape is released`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('bar');
+		render('Hello\n');
+		const callCount = (stdout.write as any).callCount as number;
+
+		render.setCursorShape(undefined);
+		render('Hello\n');
+
+		t.assert.deepStrictEqual(writesSince(stdout, callCount), [
+			resetCursorShape,
+		]);
+
+		// Nothing more to restore.
+		t.assert.strictEqual(render('Hello\n'), false);
+		t.assert.deepStrictEqual(writesSince(stdout, callCount), [
+			resetCursorShape,
+		]);
+	});
+
+	test(`${name} - never writes a cursor shape when none is set`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape(undefined);
+		render('Hello\n');
+		render.sync('World\n');
+		render.done();
+
+		t.assert.ok(!writesSince(stdout, 0).join('').includes(' q'));
+	});
+
+	test(`${name} - isCursorDirty reports a pending cursor shape change`, (t: TestContext) => {
+		const {render} = createRenderForMode(incremental);
+
+		t.assert.strictEqual(render.isCursorDirty(), false);
+		render.setCursorShape('bar');
+		t.assert.strictEqual(render.isCursorDirty(), true);
+		render('Hello\n');
+		t.assert.strictEqual(render.isCursorDirty(), false);
+		render.setCursorShape('bar');
+		t.assert.strictEqual(render.isCursorDirty(), false);
+		render.setCursorShape(undefined);
+		t.assert.strictEqual(render.isCursorDirty(), true);
+	});
+
+	test(`${name} - clear() keeps the cursor shape, which erasing doesn't change`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('bar');
+		render('Hello\n');
+		const callCount = (stdout.write as any).callCount as number;
+
+		render.clear();
+		render.setCursorShape('bar');
+		render('Hello\n');
+
+		t.assert.ok(!writesSince(stdout, callCount).join('').includes(' q'));
+	});
+
+	test(`${name} - done() restores the terminal's cursor shape once`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('bar');
+		render('Hello\n');
+		const callCount = (stdout.write as any).callCount as number;
+
+		render.done();
+		render.done();
+
+		const writes = writesSince(stdout, callCount);
+		t.assert.strictEqual(writes[0], resetCursorShape);
+		t.assert.strictEqual(writes.join('').split(resetCursorShape).length - 1, 1);
+	});
+
+	test(`${name} - the next render after done() applies the requested cursor shape again`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('bar');
+		render('Hello\n');
+		render.done();
+		render.reset();
+		const callCount = (stdout.write as any).callCount as number;
+
+		render('Hello\n');
+
+		t.assert.strictEqual(writesSince(stdout, callCount)[0], barCursorShape);
+	});
+
+	test(`${name} - sync() writes the cursor shape, and done() restores it`, (t: TestContext) => {
+		const {stdout, render} = createRenderForMode(incremental);
+
+		render.setCursorShape('bar');
+		render.sync('Hello\n');
+
+		t.assert.deepStrictEqual(writesSince(stdout, 0), [barCursorShape]);
+
+		render.setCursorShape('bar');
+		render.sync('World\n');
+		t.assert.deepStrictEqual(writesSince(stdout, 0), [barCursorShape]);
+
+		render.done();
+		t.assert.strictEqual(writesSince(stdout, 1)[0], resetCursorShape);
+	});
+}
+
+test('standard rendering - writes the cursor shape ahead of a cursor-only update', (t: TestContext) => {
+	const stdout = createStdout();
+	const render = logUpdate.create(stdout, {showCursor: true});
+
+	render.setCursorShape('bar');
+	render.setCursorPosition({x: 0, y: 0});
+	render('Hello\n');
+	const callCount = (stdout.write as any).callCount as number;
+
+	render.setCursorShape('block');
+	render.setCursorPosition({x: 2, y: 0});
+	render('Hello\n');
+
+	const writes = writesSince(stdout, callCount);
+	t.assert.strictEqual(writes.length, 2);
+	t.assert.strictEqual(writes[0], '\u{1B}[2 q');
+	t.assert.ok(writes[1]!.includes(ansiEscapes.cursorTo(2)));
+});

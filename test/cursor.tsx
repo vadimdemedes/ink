@@ -1,17 +1,20 @@
 import test, {type TestContext} from 'node:test';
-import React, {Suspense, useEffect, useState} from 'react';
+import React, {Suspense, memo, useEffect, useState} from 'react';
 import ansiEscapes from 'ansi-escapes';
 import delay from 'delay';
 import {
 	render,
 	Box,
 	Text,
+	useApp,
 	useInput,
 	useCursor,
 	useStdout,
 	useStderr,
+	type CursorShape,
 } from '../src/index.js';
 import {homeAndEraseDown} from '../src/ink.js';
+import {bsu, esu} from '../src/write-synchronized.js';
 import {createStdin, emitReadable} from './helpers/create-stdin.js';
 import createStdout from './helpers/create-stdout.js';
 import {reconstructTerminalLines} from './helpers/reconstruct-terminal.js';
@@ -971,4 +974,406 @@ for (const {name, incremental} of inkRenderingModes) {
 
 		unmount();
 	});
+}
+
+const barCursorShape = '\u{1B}[6 q';
+const blockCursorShape = '\u{1B}[2 q';
+const resetCursorShape = '\u{1B}[0 q';
+
+const countOccurrences = (text: string, part: string): number =>
+	text.split(part).length - 1;
+
+test('useCursor: writes the cursor shape and position from options', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function App() {
+		useCursor({position: {x: 2, y: 0}, shape: 'bar'});
+		return <Text>{'> '}</Text>;
+	}
+
+	const {unmount, waitUntilRenderFlush} = render(<App />, {
+		stdout,
+		interactive: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+
+	const output = stdout.getWrites().join('');
+	t.assert.strictEqual(countOccurrences(output, barCursorShape), 1);
+	t.assert.ok(output.includes(ansiEscapes.cursorTo(2)));
+	t.assert.ok(output.includes(showCursorEscape));
+});
+
+test('useCursor: still returns setCursorPosition alongside the options', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function App() {
+		const {setCursorPosition} = useCursor({shape: 'bar'});
+		setCursorPosition({x: 3, y: 0});
+		return <Text>{'>  '}</Text>;
+	}
+
+	const {unmount, waitUntilRenderFlush} = render(<App />, {
+		stdout,
+		interactive: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+
+	const output = stdout.getWrites().join('');
+	t.assert.ok(output.includes(barCursorShape));
+	t.assert.ok(output.includes(ansiEscapes.cursorTo(3)));
+	t.assert.ok(output.includes(showCursorEscape));
+});
+
+function ShapeChild({isVisible}: {readonly isVisible: boolean}) {
+	useCursor({shape: 'bar'});
+	return isVisible ? <Text>child</Text> : null;
+}
+
+for (const isVisible of [true, false]) {
+	test(`useCursor: restores the cursor shape when the owner unmounts while the app keeps running (owner ${isVisible ? 'renders text' : 'renders nothing'})`, async (t: TestContext) => {
+		const stdout = createStdout();
+
+		function Parent({showChild}: {readonly showChild: boolean}) {
+			return (
+				<Box flexDirection="column">
+					<Text>parent</Text>
+					{showChild ? <ShapeChild isVisible={isVisible} /> : null}
+				</Box>
+			);
+		}
+
+		const {rerender, unmount, waitUntilRenderFlush} = render(
+			<Parent showChild />,
+			{stdout, interactive: true},
+		);
+		t.after(() => {
+			unmount();
+		});
+		await waitUntilRenderFlush();
+		t.assert.ok(stdout.getWrites().join('').includes(barCursorShape));
+		const writesBeforeUnmount = stdout.getWrites().length;
+
+		rerender(<Parent showChild={false} />);
+		await waitUntilRenderFlush();
+
+		const output = stdout.getWrites().slice(writesBeforeUnmount).join('');
+		t.assert.strictEqual(countOccurrences(output, resetCursorShape), 1);
+		t.assert.ok(!output.includes(barCursorShape));
+	});
+}
+
+test('useCursor: restores the cursor shape when the owner stops passing shape', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function App({hasShape}: {readonly hasShape: boolean}) {
+		useCursor(hasShape ? {shape: 'bar'} : {});
+		return <Text>Hello</Text>;
+	}
+
+	const {rerender, unmount, waitUntilRenderFlush} = render(<App hasShape />, {
+		stdout,
+		interactive: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+	const writesBefore = stdout.getWrites().length;
+
+	rerender(<App hasShape={false} />);
+	await waitUntilRenderFlush();
+
+	// Only the cursor shape changed, so the frame isn't written again.
+	const output = stdout.getWrites().slice(writesBefore).join('');
+	t.assert.strictEqual(countOccurrences(output, resetCursorShape), 1);
+	t.assert.ok(!output.includes('Hello'));
+});
+
+test('useCursor: writes only the new cursor shape when it changes', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function App({shape}: {readonly shape: 'bar' | 'block'}) {
+		useCursor({shape});
+		return <Text>Hello</Text>;
+	}
+
+	const {rerender, unmount, waitUntilRenderFlush} = render(
+		<App shape="bar" />,
+		{stdout, interactive: true},
+	);
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+	const writesBefore = stdout.getWrites().length;
+
+	rerender(<App shape="bar" />);
+	await waitUntilRenderFlush();
+	t.assert.strictEqual(stdout.getWrites().slice(writesBefore).join(''), '');
+
+	rerender(<App shape="block" />);
+	await waitUntilRenderFlush();
+	const output = stdout.getWrites().slice(writesBefore).join('');
+	t.assert.strictEqual(countOccurrences(output, blockCursorShape), 1);
+	t.assert.ok(!output.includes(resetCursorShape));
+	t.assert.ok(!output.includes('Hello'));
+});
+
+test('useCursor: keeps the cursor shape when the owner skips a render', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	const MemoizedShapeChild = memo(ShapeChild);
+
+	function Parent({count}: {readonly count: number}) {
+		return (
+			<Box flexDirection="column">
+				<Text>{`count: ${count}`}</Text>
+				<MemoizedShapeChild isVisible />
+			</Box>
+		);
+	}
+
+	const {rerender, unmount, waitUntilRenderFlush} = render(
+		<Parent count={0} />,
+		{stdout, interactive: true},
+	);
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+	const writesBefore = stdout.getWrites().length;
+
+	rerender(<Parent count={1} />);
+	await waitUntilRenderFlush();
+
+	const output = stdout.getWrites().slice(writesBefore).join('');
+	t.assert.ok(output.includes('count: 1'));
+	t.assert.ok(!output.includes(' q'));
+});
+
+test('useCursor: writes the cursor shape again when a new owner mounts', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function Parent({showChild}: {readonly showChild: boolean}) {
+		return showChild ? <ShapeChild isVisible /> : <Text>no shape</Text>;
+	}
+
+	const {rerender, unmount, waitUntilRenderFlush} = render(
+		<Parent showChild />,
+		{stdout, interactive: true},
+	);
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+
+	rerender(<Parent showChild={false} />);
+	await waitUntilRenderFlush();
+	const writesBeforeRemount = stdout.getWrites().length;
+
+	rerender(<Parent showChild />);
+	await waitUntilRenderFlush();
+
+	t.assert.ok(
+		stdout
+			.getWrites()
+			.slice(writesBeforeRemount)
+			.join('')
+			.includes(barCursorShape),
+	);
+});
+
+test('useCursor: restores the cursor shape on unmount', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	const {unmount, waitUntilRenderFlush} = render(<ShapeChild isVisible />, {
+		stdout,
+		interactive: true,
+	});
+	await waitUntilRenderFlush();
+	const writesBeforeUnmount = stdout.getWrites().length;
+
+	unmount();
+
+	const output = stdout.getWrites().slice(writesBeforeUnmount).join('');
+	t.assert.strictEqual(countOccurrences(output, resetCursorShape), 1);
+});
+
+test('useCursor: writes no cursor shape when not interactive', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	const {unmount, waitUntilRenderFlush} = render(<ShapeChild isVisible />, {
+		stdout,
+		interactive: false,
+	});
+	await waitUntilRenderFlush();
+	unmount();
+
+	t.assert.ok(!stdout.getWrites().join('').includes(' q'));
+});
+
+test('useCursor: writes no cursor shape in screen-reader mode', async (t: TestContext) => {
+	const stdout = createStdout();
+
+	function App({text}: {readonly text: string}) {
+		useCursor({shape: 'bar'});
+		return <Text>{text}</Text>;
+	}
+
+	const {rerender, unmount, waitUntilRenderFlush} = render(
+		<App text="Hello" />,
+		{stdout, interactive: true, isScreenReaderEnabled: true},
+	);
+	await waitUntilRenderFlush();
+	rerender(<App text="World" />);
+	await waitUntilRenderFlush();
+	unmount();
+
+	const output = stdout.getWrites().join('');
+	t.assert.ok(output.includes('World'));
+	t.assert.ok(!output.includes(' q'));
+});
+
+test('useCursor: hands the terminal over with its own cursor shape and applies the shape again on resume', async (t: TestContext) => {
+	const stdout = createStdout();
+	let suspendTerminal!: ReturnType<typeof useApp>['suspendTerminal'];
+
+	function App() {
+		suspendTerminal = useApp().suspendTerminal;
+		useCursor({shape: 'bar'});
+		return <Text>Hello</Text>;
+	}
+
+	const {unmount, waitUntilRenderFlush} = render(<App />, {
+		stdout,
+		interactive: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+	await waitUntilRenderFlush();
+	const writesBeforeSuspend = stdout.getWrites().length;
+
+	const suspension = await suspendTerminal();
+	const handoff = stdout.getWrites().slice(writesBeforeSuspend).join('');
+	t.assert.strictEqual(countOccurrences(handoff, resetCursorShape), 1);
+	const writesBeforeResume = stdout.getWrites().length;
+
+	await suspension.resume();
+	const resume = stdout.getWrites().slice(writesBeforeResume).join('');
+	t.assert.strictEqual(countOccurrences(resume, barCursorShape), 1);
+	t.assert.ok(resume.indexOf(barCursorShape) < resume.indexOf('Hello'));
+});
+
+function ShapeBox({shape}: {readonly shape?: CursorShape}) {
+	useCursor(shape === undefined ? {} : {shape});
+	return <Text>box</Text>;
+}
+
+function PositionOnly() {
+	useCursor({position: {x: 0, y: 0}});
+	return <Text>position</Text>;
+}
+
+for (const isConcurrent of [false, true]) {
+	for (const {name, incremental} of inkRenderingModes) {
+		const mode = `${name}${isConcurrent ? ', concurrent' : ''}`;
+
+		test(`useCursor (${mode}): hands the cursor shape to a sibling in one render`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function Siblings({
+				first,
+				second,
+			}: {
+				readonly first?: CursorShape;
+				readonly second?: CursorShape;
+			}) {
+				return (
+					<Box flexDirection="column">
+						<ShapeBox shape={first} />
+						<ShapeBox shape={second} />
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<Siblings second="block" />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+			t.assert.ok(stdout.getWrites().join('').includes(blockCursorShape));
+			const writesBefore = stdout.getWrites().length;
+
+			// The second box's cleanup runs after the first box's request in the same commit.
+			rerender(<Siblings first="bar" />);
+			await waitUntilRenderFlush();
+
+			const output = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.strictEqual(output, bsu + barCursorShape + esu);
+			t.assert.ok(!output.includes(resetCursorShape));
+		});
+
+		test(`useCursor (${mode}): a position-only useCursor does not clear the cursor shape`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function App({showPosition}: {readonly showPosition: boolean}) {
+				return (
+					<Box flexDirection="column">
+						<ShapeBox shape="bar" />
+						{showPosition ? <PositionOnly /> : null}
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<App showPosition={false} />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+			t.assert.strictEqual(
+				countOccurrences(stdout.getWrites().join(''), barCursorShape),
+				1,
+			);
+			const writesBefore = stdout.getWrites().length;
+
+			rerender(<App showPosition />);
+			await waitUntilRenderFlush();
+			const mountOutput = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.ok(mountOutput.includes('position'));
+			t.assert.ok(!mountOutput.includes(' q'));
+			const writesBeforeUnmount = stdout.getWrites().length;
+
+			rerender(<App showPosition={false} />);
+			await waitUntilRenderFlush();
+			const unmountOutput = stdout
+				.getWrites()
+				.slice(writesBeforeUnmount)
+				.join('');
+			t.assert.ok(!unmountOutput.includes('position'));
+			t.assert.ok(!unmountOutput.includes(' q'));
+		});
+	}
 }
