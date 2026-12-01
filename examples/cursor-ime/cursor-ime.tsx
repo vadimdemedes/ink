@@ -46,11 +46,21 @@ function App() {
 	// `cursor` is a string index that always sits on a grapheme boundary.
 	const [state, setState] = useState({text: '', cursor: 0});
 	const {text, cursor} = state;
-	const {setCursorPosition} = useCursor();
+	const [mode, setMode] = useState<'insert' | 'normal'>('insert');
 	const {columns} = useWindowSize();
 
 	// Several keys can arrive before the next render, so every edit is computed from the previous state.
 	useInput((input, key) => {
+		if (key.escape) {
+			setMode('normal');
+			return;
+		}
+
+		if (mode === 'normal' && input === 'i') {
+			setMode('insert');
+			return;
+		}
+
 		if (key.leftArrow) {
 			setState(previous => ({
 				...previous,
@@ -67,6 +77,11 @@ function App() {
 					Math.min(previous.cursor + 1, previous.text.length),
 				),
 			}));
+			return;
+		}
+
+		// Normal mode only moves the cursor.
+		if (mode === 'normal') {
 			return;
 		}
 
@@ -105,8 +120,7 @@ function App() {
 		}
 	});
 
-	const heading =
-		'Type Korean, left/right arrows move the cursor (Ctrl+C to exit):';
+	const heading = `Type Korean, left/right arrows move the cursor, Esc and i switch between normal and insert mode (Ctrl+C to exit). Mode: ${mode}`;
 	const prompt = '> ';
 	const headingRows = wrap(heading, columns).split('\n').length;
 	// The trailing space is a cell for the cursor, so a cursor at the end of input that fills the row gets a row of its own. It is rendered as well, so the frame is as tall as the rows the cursor is placed in.
@@ -116,7 +130,10 @@ function App() {
 		`${prompt}${text.slice(0, cursor)}`.normalize().length,
 		columns,
 	);
-	setCursorPosition({x: position.x, y: headingRows + position.y});
+	useCursor({
+		position: {x: position.x, y: headingRows + position.y},
+		shape: mode === 'insert' ? 'bar' : 'block',
+	});
 
 	return (
 		<Box flexDirection="column">
