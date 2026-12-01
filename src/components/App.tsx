@@ -53,7 +53,10 @@ type Props = {
 		resumeInput: () => void,
 	) => void;
 	readonly setCursorPosition: (position: CursorPosition | undefined) => void;
-	readonly setCursorShape: (shape: CursorShape | undefined) => void;
+	readonly setCursorShape: (
+		shape: CursorShape | undefined,
+		owner: unknown,
+	) => void;
 	readonly interactive: boolean;
 	readonly renderThrottleMs: number;
 };

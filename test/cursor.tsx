@@ -11,8 +11,10 @@ import {
 	useCursor,
 	useStdout,
 	useStderr,
+	type CursorShape,
 } from '../src/index.js';
 import {homeAndEraseDown} from '../src/ink.js';
+import {bsu, esu} from '../src/write-synchronized.js';
 import {createStdin, emitReadable} from './helpers/create-stdin.js';
 import createStdout from './helpers/create-stdout.js';
 import {reconstructTerminalLines} from './helpers/reconstruct-terminal.js';
@@ -1268,3 +1270,110 @@ test('useCursor: hands the terminal over with its own cursor shape and applies t
 	t.assert.strictEqual(countOccurrences(resume, barCursorShape), 1);
 	t.assert.ok(resume.indexOf(barCursorShape) < resume.indexOf('Hello'));
 });
+
+function ShapeBox({shape}: {readonly shape?: CursorShape}) {
+	useCursor(shape === undefined ? {} : {shape});
+	return <Text>box</Text>;
+}
+
+function PositionOnly() {
+	useCursor({position: {x: 0, y: 0}});
+	return <Text>position</Text>;
+}
+
+for (const isConcurrent of [false, true]) {
+	for (const {name, incremental} of inkRenderingModes) {
+		const mode = `${name}${isConcurrent ? ', concurrent' : ''}`;
+
+		test(`useCursor (${mode}): hands the cursor shape to a sibling in one render`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function Siblings({
+				first,
+				second,
+			}: {
+				readonly first?: CursorShape;
+				readonly second?: CursorShape;
+			}) {
+				return (
+					<Box flexDirection="column">
+						<ShapeBox shape={first} />
+						<ShapeBox shape={second} />
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<Siblings second="block" />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+			t.assert.ok(stdout.getWrites().join('').includes(blockCursorShape));
+			const writesBefore = stdout.getWrites().length;
+
+			// The second box's cleanup runs after the first box's request in the same commit.
+			rerender(<Siblings first="bar" />);
+			await waitUntilRenderFlush();
+
+			const output = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.strictEqual(output, bsu + barCursorShape + esu);
+			t.assert.ok(!output.includes(resetCursorShape));
+		});
+
+		test(`useCursor (${mode}): a position-only useCursor does not clear the cursor shape`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function App({showPosition}: {readonly showPosition: boolean}) {
+				return (
+					<Box flexDirection="column">
+						<ShapeBox shape="bar" />
+						{showPosition ? <PositionOnly /> : null}
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<App showPosition={false} />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+			t.assert.strictEqual(
+				countOccurrences(stdout.getWrites().join(''), barCursorShape),
+				1,
+			);
+			const writesBefore = stdout.getWrites().length;
+
+			rerender(<App showPosition />);
+			await waitUntilRenderFlush();
+			const mountOutput = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.ok(mountOutput.includes('position'));
+			t.assert.ok(!mountOutput.includes(' q'));
+			const writesBeforeUnmount = stdout.getWrites().length;
+
+			rerender(<App showPosition={false} />);
+			await waitUntilRenderFlush();
+			const unmountOutput = stdout
+				.getWrites()
+				.slice(writesBeforeUnmount)
+				.join('');
+			t.assert.ok(!unmountOutput.includes('position'));
+			t.assert.ok(!unmountOutput.includes(' q'));
+		});
+	}
+}

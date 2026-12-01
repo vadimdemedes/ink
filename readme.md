@@ -2555,9 +2555,9 @@ const TextInput = () => {
 };
 ```
 
-Pass the cursor state on every render. When the component unmounts, the cursor is hidden and the terminal's own cursor shape is restored.
+Pass the cursor state on every render. When the component unmounts, the cursor is hidden and, if it set the cursor shape, the terminal's own shape is restored.
 
-See full examples at [examples/cursor-ime](examples/cursor-ime/cursor-ime.tsx) and [examples/input-area-vim](examples/input-area-vim/input-area-vim.tsx).
+See a full example at [examples/cursor-ime](examples/cursor-ime/cursor-ime.tsx).
 
 #### options
 
@@ -2588,9 +2588,9 @@ Row position from the top of the Ink output (0 = first line).
 Type: `string | undefined`\
 Values: `'block'`, `'bar'`, `'underline'`, `'blinking-block'`, `'blinking-bar'`, `'blinking-underline'`, `'default'`
 
-Cursor shape. Pass `'default'` to switch to the terminal's own shape. Omit it to keep the terminal's own shape. When the component unmounts or stops passing `shape`, the terminal's own shape is restored.
+Cursor shape. Pass `'default'` to switch to the terminal's own shape. Omit it to leave the shape as it is. If several components pass `shape`, the last one to set it wins. When that component unmounts or stops passing `shape`, or the app exits, the terminal's own shape is restored.
 
-Terminals that don't support changing the cursor shape ignore it.
+Terminals that don't support changing the cursor shape ignore it. Restoring the terminal's own shape, with `'default'` or on cleanup, is best effort: Ink sends `CSI 0 SP q`, which most terminals treat as their configured shape, but XTerm treats as a blinking block.
 
 #### setCursorPosition(position)
 
