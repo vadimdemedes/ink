@@ -272,6 +272,7 @@ export default class Ink {
 	private readonly options: Options;
 	private readonly log: LogUpdate;
 	private cursorPosition: CursorPosition | undefined;
+	private cursorShapeOwner: unknown;
 	private readonly throttledLog:
 		LogUpdate | DebouncedFunc<(output: string) => void>;
 
@@ -379,10 +380,21 @@ export default class Ink {
 		this.log.setCursorPosition(position);
 	};
 
-	setCursorShape = (shape: CursorShape | undefined): void => {
+	setCursorShape = (shape: CursorShape | undefined, owner: unknown): void => {
 		// Screen-reader output uses its own cursor placement, so it doesn't apply the cursor state from `useCursor()`.
 		if (this.isScreenReaderEnabled) {
 			return;
+		}
+
+		// One component owns the shape at a time: the last one to request it. Only that owner can release it, so another component's cleanup, which can run after the new owner's request in the same commit, doesn't reset it.
+		if (shape === undefined) {
+			if (owner !== this.cursorShapeOwner) {
+				return;
+			}
+
+			this.cursorShapeOwner = undefined;
+		} else {
+			this.cursorShapeOwner = owner;
 		}
 
 		this.log.setCursorShape(shape);

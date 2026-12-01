@@ -9,9 +9,9 @@ type Options = {
 	readonly position?: CursorPosition;
 
 	/**
-	Cursor shape. Pass `'default'` to switch to the terminal's own shape. Omit it to keep the terminal's own shape. When the component unmounts or stops passing `shape`, the terminal's own shape is restored.
+	Cursor shape. Pass `'default'` to switch to the terminal's own shape. Omit it to leave the shape as it is. If several components pass `shape`, the last one to set it wins. When that component unmounts or stops passing `shape`, or the app exits, the terminal's own shape is restored.
 
-	Terminals that don't support changing the cursor shape ignore it.
+	Terminals that don't support changing the cursor shape ignore it. Restoring the terminal's own shape, with `'default'` or on cleanup, is best effort: Ink sends `CSI 0 SP q`, which most terminals treat as their configured shape, but XTerm treats as a blinking block.
 	*/
 	readonly shape?: CursorShape;
 };
@@ -21,13 +21,15 @@ A React hook that controls the terminal cursor after each render.
 
 This is essential for IME (Input Method Editor) support, where the composing character is displayed at the cursor location, and useful for modal input, like a vim-style editor that switches between a block and a bar cursor.
 
-Pass the cursor state on every render. When the component unmounts, the cursor is hidden and the terminal's own cursor shape is restored.
+Pass the cursor state on every render. When the component unmounts, the cursor is hidden and, if it set the cursor shape, the terminal's own shape is restored.
 
 `useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to hide the cursor.
 */
 const useCursor = (options?: Options) => {
 	const context = use(CursorContext);
 	const positionRef = useRef<CursorPosition | undefined>(undefined);
+	// Identifies this hook as the owner of the cursor shape it requests.
+	const shapeOwner = useRef({}).current;
 
 	const setCursorPosition = useCallback(
 		(position: CursorPosition | undefined) => {
@@ -42,10 +44,16 @@ const useCursor = (options?: Options) => {
 	// This prevents cursor state from leaking across render boundaries.
 	useInsertionEffect(() => {
 		context.setCursorPosition(options?.position ?? positionRef.current);
-		context.setCursorShape(options?.shape);
+		const shape = options?.shape;
+		if (shape !== undefined) {
+			context.setCursorShape(shape, shapeOwner);
+		}
+
 		return () => {
 			context.setCursorPosition(undefined);
-			context.setCursorShape(undefined);
+			if (shape !== undefined) {
+				context.setCursorShape(undefined, shapeOwner);
+			}
 		};
 	});
 
