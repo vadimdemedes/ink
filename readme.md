@@ -1837,6 +1837,13 @@ Default: `false`
 
 Delete key was pressed.
 
+###### key.functionKey
+
+Type: `number | undefined`\
+Default: `undefined`
+
+Number of the function key that was pressed. For example, if the user presses F5, `key.functionKey` equals `5`.
+
 ###### key.pageDown
 
 ###### key.pageUp

@@ -226,6 +226,27 @@ test('useInput - handle Ctrl+F1 without crashing', async (t: TestContext) => {
 	t.assert.ok(ps.output.includes('exited'));
 });
 
+test('useInput - reports rxvt Ctrl+F1 as function key 1', async (t: TestContext) => {
+	const ps = term('use-input', ['rxvtCtrlF1']);
+	ps.write('\u{1B}[11^');
+	await ps.waitForExit();
+	t.assert.ok(ps.output.includes('exited'));
+});
+
+test('useInput - reports rxvt Ctrl+F2 as function key 2', async (t: TestContext) => {
+	const ps = term('use-input', ['rxvtCtrlF2']);
+	ps.write('\u{1B}[12^');
+	await ps.waitForExit();
+	t.assert.ok(ps.output.includes('exited'));
+});
+
+test('useInput - keeps text after rxvt Ctrl+F1 in bracketed paste fallback', async (t: TestContext) => {
+	const ps = term('use-input', ['pastedRxvtCtrlF1']);
+	ps.write('\u{1B}[200~\u{1B}[11^hello\u{1B}[201~');
+	await ps.waitForExit();
+	t.assert.ok(ps.output.includes('exited'));
+});
+
 test('useInput - handle unmapped ctrl escape sequence without crashing', async (t: TestContext) => {
 	const ps = term('use-input', ['unmappedCtrlSequence']);
 	// ESC [ 1 ; 5 I is focus-in with a ctrl modifier, not in the keyName map.
