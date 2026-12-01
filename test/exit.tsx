@@ -1,4 +1,5 @@
 import process from 'node:process';
+import os from 'node:os';
 import * as path from 'node:path';
 import url from 'node:url';
 import {createRequire} from 'node:module';
@@ -292,13 +293,16 @@ test(
 			term.kill('SIGINT');
 		});
 
-		await new Promise(resolve => {
-			term.onExit(resolve);
-		});
+		const exit = await new Promise<{exitCode: number; signal?: number}>(
+			resolve => {
+				term.onExit(resolve);
+			},
+		);
 
 		const barIndex = output.indexOf(barCursorShape);
 		t.assert.notStrictEqual(barIndex, -1);
 		t.assert.ok(output.slice(barIndex).includes(resetCursorShape));
+		t.assert.strictEqual(exit.signal, os.constants.signals.SIGINT);
 	},
 );
 

@@ -7,3 +7,6 @@ function App() {
 }
 
 render(<App />);
+
+// Keep the process alive, so it can only exit from the signal.
+setInterval(() => {}, 1000);
