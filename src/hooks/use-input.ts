@@ -83,6 +83,11 @@ export type Key = {
 	delete: boolean;
 
 	/**
+	Number of the function key that was pressed, such as `1` for F1. `undefined` for other keys.
+	*/
+	functionKey?: number;
+
+	/**
 	[Meta key](https://en.wikipedia.org/wiki/Meta_key) was pressed.
 	*/
 	meta: boolean;
@@ -192,6 +197,9 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 			tab: keypress.name === 'tab',
 			backspace: keypress.name === 'backspace',
 			delete: keypress.name === 'delete',
+			functionKey: /^f\d+$/.test(keypress.name)
+				? Number(keypress.name.slice(1))
+				: undefined,
 			meta: keypress.meta,
 			// Kitty keyboard protocol modifiers
 			super: keypress.super ?? false,
@@ -221,6 +229,11 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 			nonAlphanumericKeys.includes(keypress.name)
 		) {
 			input = '';
+
+			const rxvtCtrlFunctionKey = /^.\[\d+\^/su.exec(keypress.sequence);
+			if (rxvtCtrlFunctionKey && key.functionKey !== undefined) {
+				input = keypress.sequence.slice(rxvtCtrlFunctionKey[0].length);
+			}
 		}
 
 		// Strip escape prefix from broken/incomplete sequences that
