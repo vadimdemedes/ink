@@ -393,17 +393,17 @@ If `truncate-*` is passed, Ink will truncate text instead, resulting in one line
 <Box width={7}>
 	<Text wrap="truncate">Hello World</Text>
 </Box>
-//=> 'Hello…'
+//=> 'Hello …'
 
 <Box width={7}>
 	<Text wrap="truncate-middle">Hello World</Text>
 </Box>
-//=> 'He…ld'
+//=> 'Hel…rld'
 
 <Box width={7}>
 	<Text wrap="truncate-start">Hello World</Text>
 </Box>
-//=> '…World'
+//=> '… World'
 ```
 
 ### `<Box>`
