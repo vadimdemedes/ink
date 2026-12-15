@@ -237,6 +237,16 @@ const wrapNextGrapheme = (
 	return undefined;
 };
 
+const isNextGraphemeNewline = (text: string, atIndex: number) => {
+	for (const {token} of iterateAnsiGraphemes(text.slice(atIndex))) {
+		if (token.type === 'grapheme') {
+			return token.value === '\n' || token.value === '\r\n';
+		}
+	}
+
+	return false;
+};
+
 export class InlineCursorHelper {
 	public static withText(text: string) {
 		const helper = new InlineCursorHelper();
@@ -254,6 +264,10 @@ export class InlineCursorHelper {
 	private text = '';
 	private cursorIndex: number | undefined;
 	private cursorAtEnd = false;
+	// The cursor sits right before a newline. A marker on the newline would be
+	// lost when truncation cuts a later line, so the cursor is tracked by index
+	// and located at the end of the text before it instead.
+	private cursorAtLineEnd = false;
 
 	private isTransformed = false;
 	private textWithCursor: string | undefined;
@@ -270,6 +284,9 @@ export class InlineCursorHelper {
 		} else if (this.cursorIndex === undefined) {
 			// No cursor
 			return;
+		} else if (isNextGraphemeNewline(this.text, this.cursorIndex)) {
+			this.cursorAtLineEnd = true;
+			withCursor = this.text;
 		} else {
 			const wrapped = wrapNextGrapheme(this.text, this.cursorIndex);
 			if (wrapped === undefined) {
@@ -297,6 +314,10 @@ export class InlineCursorHelper {
 		// A transform (especially, sanitizing) may have moved
 		// the cursor from our index
 		const {cursorSequence} = this;
+		if (this.cursorAtLineEnd) {
+			return this.cursorIndex;
+		}
+
 		if (cursorSequence === undefined) {
 			// The cursor must have been at the end of the sanitized text
 			return this.text.length;
@@ -351,11 +372,17 @@ export class InlineCursorHelper {
 	public transform(handler: (text: string) => string) {
 		this.isTransformed = true;
 		const withCursor = this.ensureTextWithCursor();
-		if (withCursor !== undefined) {
-			this.textWithCursor = handler(withCursor);
+		if (this.cursorAtLineEnd && this.cursorIndex !== undefined) {
+			this.cursorIndex = handler(this.text.slice(0, this.cursorIndex)).length;
 		}
 
 		this.text = handler(this.text);
+		this.textWithCursor =
+			withCursor === undefined
+				? undefined
+				: this.cursorAtLineEnd
+					? this.text
+					: handler(withCursor);
 	}
 
 	/**
@@ -376,6 +403,7 @@ export class InlineCursorHelper {
 		this.text = transformed;
 		this.textWithCursor = undefined;
 		this.cursorSequence = undefined;
+		this.cursorAtLineEnd = false;
 	}
 
 	public setCursorPosition() {
@@ -388,8 +416,12 @@ export class InlineCursorHelper {
 			return getPositionWhen(this.text, () => false);
 		}
 
-		const withCursor = this.ensureTextWithCursor();
-		const {cursorSequence} = this;
+		this.ensureTextWithCursor();
+		if (this.cursorAtLineEnd && this.cursorIndex !== undefined) {
+			return getPositionWhen(this.text.slice(0, this.cursorIndex), () => false);
+		}
+
+		const {cursorSequence, textWithCursor: withCursor} = this;
 		if (withCursor === undefined || cursorSequence === undefined) {
 			return undefined;
 		}

@@ -2225,3 +2225,140 @@ test('onCursorUpdated reports a cursor moved by a render nested in onRender once
 	]);
 	instance.unmount();
 });
+
+for (const columns of [5, 6]) {
+	test(`wrap=truncate - cursor before a newline survives truncation of a later line at ${columns} columns`, async (t: TestContext) => {
+		await withInteractiveRender(
+			<Text wrap="truncate">
+				abc
+				<Cursor />
+				{'\n123456'}
+			</Text>,
+			{stdoutColumns: columns},
+			({getLastCursor}) => {
+				t.assert.deepStrictEqual(getLastCursor(), {x: 3, y: 0});
+			},
+		);
+	});
+}
+
+// A cursor at the end of its own truncated line lands after the ellipsis,
+// the same as a cursor at the end of truncated single-line text.
+for (const wrap of [
+	'truncate-end',
+	'truncate-middle',
+	'truncate-start',
+] as const) {
+	test(`wrap=${wrap} - cursor at the end of its own truncated line before a newline`, async (t: TestContext) => {
+		await withInteractiveRender(
+			<Text wrap={wrap}>
+				abcdefgh
+				<Cursor />
+				{'\n12'}
+			</Text>,
+			{stdoutColumns: 5},
+			({getLastCursor}) => {
+				t.assert.deepStrictEqual(getLastCursor(), {x: 5, y: 0});
+			},
+		);
+	});
+}
+
+test('wrap=truncate - cursor on an empty line before a truncated line', async (t: TestContext) => {
+	await withInteractiveRender(
+		<Text wrap="truncate">
+			{'abc\n'}
+			<Cursor />
+			{'\n123456'}
+		</Text>,
+		{stdoutColumns: 5},
+		({getLastCursor}) => {
+			t.assert.deepStrictEqual(getLastCursor(), {x: 0, y: 1});
+		},
+	);
+});
+
+test('wrap=truncate - cursor at index 0 before a newline', async (t: TestContext) => {
+	await withInteractiveRender(
+		<Text wrap="truncate">
+			<Cursor />
+			{'\n123456'}
+		</Text>,
+		{stdoutColumns: 5},
+		({getLastCursor}) => {
+			t.assert.deepStrictEqual(getLastCursor(), {x: 0, y: 0});
+		},
+	);
+});
+
+test('wrap=wrap - cursor before a newline after a wrapped line', async (t: TestContext) => {
+	await withInteractiveRender(
+		<Text>
+			abcdefgh
+			<Cursor />
+			{'\n123456'}
+		</Text>,
+		{stdoutColumns: 5},
+		({getLastCursor}) => {
+			t.assert.deepStrictEqual(getLastCursor(), {x: 3, y: 1});
+		},
+	);
+});
+
+test('wrap=wrap - cursor before a newline on a line that fits', async (t: TestContext) => {
+	await withInteractiveRender(
+		<Text>
+			abc
+			<Cursor />
+			{'\n1234567'}
+		</Text>,
+		{stdoutColumns: 5},
+		({getLastCursor}) => {
+			t.assert.deepStrictEqual(getLastCursor(), {x: 3, y: 0});
+		},
+	);
+});
+
+test('wrap=wrap - cursor on an empty line after a wrapped line', async (t: TestContext) => {
+	await withInteractiveRender(
+		<Text>
+			{'abcdefgh\n'}
+			<Cursor />
+			{'\n1234567'}
+		</Text>,
+		{stdoutColumns: 5},
+		({getLastCursor}) => {
+			t.assert.deepStrictEqual(getLastCursor(), {x: 0, y: 2});
+		},
+	);
+});
+
+for (const columns of [5, 6]) {
+	test(`wrap=truncate - cursor before a CRLF survives truncation of a later line at ${columns} columns`, async (t: TestContext) => {
+		await withInteractiveRender(
+			<Text wrap="truncate">
+				abc
+				<Cursor />
+				{'\r\n123456'}
+			</Text>,
+			{stdoutColumns: columns},
+			({getLastCursor}) => {
+				t.assert.deepStrictEqual(getLastCursor(), {x: 3, y: 0});
+			},
+		);
+	});
+}
+
+test('wrap=wrap - cursor before a CRLF after a wrapped line', async (t: TestContext) => {
+	await withInteractiveRender(
+		<Text>
+			abcdefg
+			<Cursor />
+			{'\r\n12'}
+		</Text>,
+		{stdoutColumns: 5},
+		({getLastCursor}) => {
+			t.assert.deepStrictEqual(getLastCursor(), {x: 2, y: 1});
+		},
+	);
+});
