@@ -1735,6 +1735,8 @@ This is essential for IME (Input Method Editor) support, where the composing cha
 
 Inside a [`<Transform>`](#transform), the cursor is only tracked for transforms that keep each grapheme at the same position, such as styling or masking. Transforms that add or remove characters may misplace it.
 
+An input that renders `<Cursor />` should reserve a cell after its text, for example with a trailing space. Without it, a cursor at the end of a row has no cell to occupy, and an empty input has no row to show the cursor on.
+
 ```jsx
 import {useState} from 'react';
 import {Box, Cursor, Text} from 'ink';
@@ -1749,7 +1751,7 @@ const TextInput = () => {
 			<Text>
 				{prompt}
 				{text}
-				<Cursor />
+				<Cursor />{' '}
 			</Text>
 		</Box>
 	);
@@ -2577,12 +2579,14 @@ const TextInput = () => {
 			<Text>Type here:</Text>
 			<Text>
 				{prompt}
-				{text}
+				{text}{' '}
 			</Text>
 		</Box>
 	);
 };
 ```
+
+Reserve a cell after the input text, for example with a trailing space, so an end-of-row cursor has its own cell and an empty input still has a row to show the cursor on.
 
 #### setCursorPosition(position)
 
