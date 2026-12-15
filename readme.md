@@ -1733,6 +1733,8 @@ This is essential for IME (Input Method Editor) support, where the composing cha
 
 `<Cursor>` usage may not be mixed with `useCursor`. Only the last-rendered (in the DOM) will be checked—do not attempt to render more than one `<Cursor>`.
 
+Inside a [`<Transform>`](#transform), the cursor is only tracked for transforms that keep each grapheme at the same position, such as styling or masking. Transforms that add or remove characters may misplace it.
+
 ```jsx
 import {useState} from 'react';
 import {Box, Cursor, Text} from 'ink';

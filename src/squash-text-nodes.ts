@@ -60,7 +60,7 @@ const squashTextNodes = (node: DOMElement): SquashedOutput => {
 						.map((line, lineIndex) => transform(line, lineIndex))
 						.join('\n');
 				nodeText = transformLines(nodeText);
-				nodeCursor?.transformContent(transformLines);
+				nodeCursor?.setTransformedContent(nodeText);
 			}
 		}
 

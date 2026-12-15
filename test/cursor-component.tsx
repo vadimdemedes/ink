@@ -2015,26 +2015,39 @@ test('<Cursor /> inside a nested space-preserving <Transform /> tracks the trans
 	);
 });
 
-test('<Cursor /> inside a nested suffix-adding <Transform /> stays on its grapheme', async (t: TestContext) => {
-	const bracket = (s: string) => `[${s}]`;
+test('<Cursor /> inside a nested <Transform /> never exposes the cursor marker or partial text', async (t: TestContext) => {
+	const calls: string[] = [];
+	const parseAndColor = (line: string) => {
+		calls.push(line);
+		const plain = stripAnsi(line);
+		JSON.parse(plain);
+		return `\u{1B}[32m${plain}\u{1B}[39m`;
+	};
 
 	await withInteractiveRender(
 		<Box>
 			<Text>
-				<Transform transform={bracket}>
+				<Transform transform={parseAndColor}>
 					<Text>
-						ab
-						<Cursor />c
+						[1,
+						<Cursor />
+						2]
 					</Text>
 				</Transform>
 			</Text>
 		</Box>,
 		{stdoutColumns: 20},
 		({getLastCursor, getLastTrimmedRender}) => {
-			t.assert.strictEqual(getLastTrimmedRender(), '[abc]');
+			t.assert.strictEqual(getLastTrimmedRender(), '[1,2]');
 			t.assert.deepStrictEqual(getLastCursor(), {x: 3, y: 0});
 		},
 	);
+
+	t.assert.ok(calls.length > 0);
+	for (const call of calls) {
+		t.assert.ok(!call.includes('\u{1B}]8;'), JSON.stringify(call));
+		JSON.parse(stripAnsi(call));
+	}
 });
 
 test('<Cursor /> above the top of the frame is hidden', async (t: TestContext) => {

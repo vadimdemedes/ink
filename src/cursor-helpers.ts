@@ -314,50 +314,6 @@ export class InlineCursorHelper {
 		return undefined;
 	}
 
-	// Runs `handler` over the text with the cursor marker in it. Returns the
-	// cursor's index in `transformed` if exactly one marker survived and removing
-	// it yields `transformed`, or `undefined` if the transform didn't preserve it.
-	private transformMarkedCursorIndex(
-		handler: (text: string) => string,
-		cursorIndex: number,
-		transformed: string,
-	) {
-		const marked = wrapNextGrapheme(this.text, cursorIndex);
-		if (marked === undefined) {
-			return undefined;
-		}
-
-		const markerOpen = getCursorMarkerOpen();
-		const output = handler(marked.wrapped);
-		const openIndex = output.indexOf(markerOpen);
-		if (openIndex === -1 || output.includes(markerOpen, openIndex + 1)) {
-			return undefined;
-		}
-
-		const contentIndex = openIndex + markerOpen.length;
-		const closeIndex = output.indexOf(cursorMarkerClose, contentIndex);
-		if (closeIndex === -1) {
-			return undefined;
-		}
-
-		const withoutMarker =
-			output.slice(0, openIndex) +
-			output.slice(contentIndex, closeIndex) +
-			output.slice(closeIndex + cursorMarkerClose.length);
-		return withoutMarker === transformed ? openIndex : undefined;
-	}
-
-	// Fallback for transforms that don't preserve the marker: place the cursor
-	// on the grapheme following those `handler` produces for the text before it.
-	private countTransformedCursorIndex(
-		handler: (text: string) => string,
-		cursorIndex: number,
-		transformed: string,
-	) {
-		const transformedBefore = handler(this.text.slice(0, cursorIndex));
-		return findGraphemeIndex(transformed, countGraphemes(transformedBefore));
-	}
-
 	public get hasCursor() {
 		return this.cursorAtEnd || this.cursorIndex !== undefined;
 	}
@@ -403,18 +359,17 @@ export class InlineCursorHelper {
 	}
 
 	/**
-	Apply a transform that may rewrite content, like `<Transform>`. Transforms are expected to preserve ANSI sequences, so the cursor marker is passed through the transform and located in its output. A transform that doesn't preserve the marker (for example, one that masks every character) falls back to placing the cursor on the grapheme following those the transform produces for the text before the cursor.
+	Apply a transform that may rewrite content, like `<Transform>`. `transformed` is the result of running the transform over the current text. The cursor is placed on the same grapheme number in `transformed`, so transforms are expected to keep each grapheme at its position.
 	*/
-	public transformContent(handler: (text: string) => string) {
-		const transformed = handler(this.text);
-
+	public setTransformedContent(transformed: string) {
 		const cursorIndex = this.cursorAtEnd
 			? undefined
 			: this.resolveCursorIndex();
 		if (cursorIndex !== undefined) {
-			this.cursorIndex =
-				this.transformMarkedCursorIndex(handler, cursorIndex, transformed) ??
-				this.countTransformedCursorIndex(handler, cursorIndex, transformed);
+			this.cursorIndex = findGraphemeIndex(
+				transformed,
+				countGraphemes(this.text.slice(0, cursorIndex)),
+			);
 			this.cursorAtEnd = this.cursorIndex === undefined;
 		}
 
