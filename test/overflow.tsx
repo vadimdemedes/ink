@@ -2,11 +2,13 @@ import test, {type TestContext} from 'node:test';
 import React from 'react';
 import boxen, {type Options} from 'boxen';
 import sliceAnsi from 'slice-ansi';
-import {Box, Text, Transform} from '../src/index.js';
+import {Box, Static, Text, Transform, render} from '../src/index.js';
 import {
 	renderToString,
 	renderToStringAsync,
 } from './helpers/render-to-string.js';
+import createStdout from './helpers/create-stdout.js';
+import {reconstructTerminalLines} from './helpers/reconstruct-terminal.js';
 
 const box = (text: string, options?: Options): string =>
 	boxen(text, {
@@ -573,14 +575,115 @@ test('out of bounds writes do not crash', (t: TestContext) => {
 		borderStyle: 'round',
 	})
 		.split('\n')
-		.map((line, index) =>
-			index === 0 || index === 9
-				? line
-				: `${line.slice(0, 10)}${line[11] ?? ''}`,
-		)
+		.map(line => line.slice(0, 10).trimEnd())
 		.join('\n');
 
 	t.assert.strictEqual(output, expected);
+});
+
+test('output wider than the terminal is clipped', (t: TestContext) => {
+	const output = renderToString(
+		<Box width={30} flexShrink={0}>
+			<Text>{'A'.repeat(30)}</Text>
+		</Box>,
+		{columns: 20},
+	);
+
+	t.assert.strictEqual(output, 'A'.repeat(20));
+});
+
+test('wide character crossing the terminal edge is blanked', (t: TestContext) => {
+	const output = renderToString(
+		<Box width={11} flexShrink={0}>
+			<Text>{'A'.repeat(9)}你</Text>
+		</Box>,
+		{columns: 10},
+	);
+
+	t.assert.strictEqual(output, 'A'.repeat(9));
+});
+
+test('static output wider than the terminal is clipped', async (t: TestContext) => {
+	const stdout = createStdout(20);
+	const instance = render(
+		<Static items={['item']}>
+			{item => (
+				<Box key={item} width={30} flexShrink={0}>
+					<Text>{'A'.repeat(30)}</Text>
+				</Box>
+			)}
+		</Static>,
+		{stdout, interactive: true, patchConsole: false},
+	);
+
+	t.after(() => {
+		instance.unmount();
+	});
+
+	await instance.waitUntilRenderFlush?.();
+
+	const lines = reconstructTerminalLines(
+		stdout.getWrites().join('').replaceAll('\n', '\r\n'),
+		10,
+	).filter(Boolean);
+
+	t.assert.deepStrictEqual(lines, ['A'.repeat(20)]);
+});
+
+test('leading zero-width character fits when the line overflows by its mark', (t: TestContext) => {
+	const output = renderToString(<Text>{'\u{301}XY'}</Text>, {columns: 2});
+
+	t.assert.strictEqual(output, '\u{301}XY');
+});
+
+test('static output is not clipped to the width of the Static element', (t: TestContext) => {
+	const output = renderToString(
+		<Static items={['ABCDEF']} style={{width: 3}}>
+			{item => (
+				<Box key={item} width={6} flexShrink={0}>
+					<Text>{item}</Text>
+				</Box>
+			)}
+		</Static>,
+		{columns: 10},
+	);
+
+	t.assert.strictEqual(output, 'ABCDEF\n');
+});
+
+test('static output is not clipped to the width of the Static element with render()', (t: TestContext) => {
+	const stdout = createStdout(10);
+	const instance = render(
+		<Static items={['ABCDEF']} style={{width: 3}}>
+			{item => (
+				<Box key={item} width={6} flexShrink={0}>
+					<Text>{item}</Text>
+				</Box>
+			)}
+		</Static>,
+		{stdout, debug: true},
+	);
+
+	t.after(() => {
+		instance.unmount();
+	});
+
+	t.assert.strictEqual(stdout.get(), 'ABCDEF\n');
+});
+
+test('static output wider than the Static element is clipped when overflow is hidden', (t: TestContext) => {
+	const output = renderToString(
+		<Static items={['ABCDEF']} style={{width: 3, overflowX: 'hidden'}}>
+			{item => (
+				<Box key={item} width={6} flexShrink={0}>
+					<Text>{item}</Text>
+				</Box>
+			)}
+		</Static>,
+		{columns: 10},
+	);
+
+	t.assert.strictEqual(output, 'ABC\n');
 });
 
 // Concurrent mode tests
