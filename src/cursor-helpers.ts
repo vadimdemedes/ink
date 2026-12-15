@@ -1,4 +1,8 @@
+import {randomBytes} from 'node:crypto';
 import ansiEscapes from 'ansi-escapes';
+import stringWidth from 'string-width';
+import {iterateAnsiGraphemes} from './string-utils.js';
+import {type AnsiToken} from './ansi-tokenizer.js';
 
 export type CursorPosition = {
 	x: number;
@@ -191,4 +195,313 @@ export const buildEraseFrame = (
 			viewportRows,
 		)
 	);
+};
+
+// The OSC 8 hyperlink used to mark the grapheme under an inline <Cursor />.
+// This is built by hand rather than with `ansiEscapes.link()` because that
+// wraps the sequence in a tmux DCS passthrough when running under tmux or
+// screen, which `sanitizeAnsi()` strips, losing the cursor entirely. The
+// marker only ever lives in the parallel string used to locate the cursor and
+// is never written to the terminal, so it does not need passthrough.
+let cursorMarkerOpen: string | undefined;
+const getCursorMarkerOpen = () => {
+	// A random per-process scheme keeps user links from matching the marker.
+	// Built lazily to avoid potentially unnecessary overhead on startup
+	cursorMarkerOpen ??= `\u{1B}]8;;ink+${randomBytes(8).toString('hex').toUpperCase()}://cursor\u{7}`;
+	return cursorMarkerOpen;
+};
+
+const cursorMarkerClose = '\u{1B}]8;;\u{7}';
+
+const wrapNextGrapheme = (
+	text: string,
+	atIndex: number,
+): {wrapped: string; sequence: string} | undefined => {
+	const afterCursor = text.slice(atIndex);
+	let wrapped = text.slice(0, atIndex);
+	for (const {index, token} of iterateAnsiGraphemes(afterCursor)) {
+		if (token.type === 'grapheme') {
+			const sequence = getCursorMarkerOpen() + token.value + cursorMarkerClose;
+			return {
+				wrapped:
+					wrapped + sequence + text.slice(atIndex + index + token.value.length),
+				sequence,
+			};
+		}
+
+		wrapped += token.value;
+	}
+
+	// If we got here, there was no grapheme after the cursor
+	// for us to wrap
+	return undefined;
+};
+
+const isNextGraphemeNewline = (text: string, atIndex: number) => {
+	for (const {token} of iterateAnsiGraphemes(text.slice(atIndex))) {
+		if (token.type === 'grapheme') {
+			return token.value === '\n' || token.value === '\r\n';
+		}
+	}
+
+	return false;
+};
+
+export class InlineCursorHelper {
+	public static withText(text: string) {
+		const helper = new InlineCursorHelper();
+		helper.text = text;
+		return helper;
+	}
+
+	public static withCursorAtEndOfText(text: string) {
+		const helper = new InlineCursorHelper();
+		helper.text = text;
+		helper.setCursorPosition();
+		return helper;
+	}
+
+	private text = '';
+	private cursorIndex: number | undefined;
+	private cursorAtEnd = false;
+	// The cursor sits right before a newline. A marker on the newline would be
+	// lost when truncation cuts a later line, so the cursor is tracked by index
+	// and located at the end of the text before it instead.
+	private cursorAtLineEnd = false;
+
+	private isTransformed = false;
+	private textWithCursor: string | undefined;
+	private cursorSequence: string | undefined;
+
+	private ensureTextWithCursor() {
+		if (this.textWithCursor !== undefined) {
+			return this.textWithCursor;
+		}
+
+		let withCursor: string;
+		if (this.cursorAtEnd) {
+			withCursor = this.text;
+		} else if (this.cursorIndex === undefined) {
+			// No cursor
+			return;
+		} else if (isNextGraphemeNewline(this.text, this.cursorIndex)) {
+			this.cursorAtLineEnd = true;
+			withCursor = this.text;
+		} else {
+			const wrapped = wrapNextGrapheme(this.text, this.cursorIndex);
+			if (wrapped === undefined) {
+				// None next
+				this.cursorAtEnd = true;
+				return this.text;
+			}
+
+			const {wrapped: wrapResult, sequence} = wrapped;
+			withCursor = wrapResult;
+			this.cursorSequence = sequence;
+		}
+
+		this.textWithCursor = withCursor;
+		return withCursor;
+	}
+
+	private resolveCursorIndex() {
+		const withCursor = this.textWithCursor;
+		if (withCursor === undefined) {
+			// Easy case; no transform applied, our index is canonical
+			return this.cursorIndex;
+		}
+
+		// A transform (especially, sanitizing) may have moved
+		// the cursor from our index
+		const {cursorSequence} = this;
+		if (this.cursorAtLineEnd) {
+			return this.cursorIndex;
+		}
+
+		if (cursorSequence === undefined) {
+			// The cursor must have been at the end of the sanitized text
+			return this.text.length;
+		}
+
+		const expectedToken = getAnsiCursorToken(cursorSequence);
+		for (const {index, token} of iterateAnsiGraphemes(
+			withoutEmptyMarkers(withCursor, expectedToken),
+		)) {
+			if (token.value === expectedToken) {
+				return index;
+			}
+		}
+
+		return undefined;
+	}
+
+	public get hasCursor() {
+		return this.cursorAtEnd || this.cursorIndex !== undefined;
+	}
+
+	public append(text: string) {
+		if (this.isTransformed) {
+			throw new Error('Appending after transform is illegal?');
+		}
+
+		if (this.cursorAtEnd) {
+			this.cursorIndex = this.text.length;
+			this.cursorAtEnd = false;
+		}
+
+		this.text += text;
+	}
+
+	public appendHelper(other: InlineCursorHelper) {
+		if (this.isTransformed) {
+			throw new Error('Appending after transform is illegal?');
+		}
+
+		if (other.cursorAtEnd) {
+			this.cursorAtEnd = true;
+		} else {
+			const resolved = other.resolveCursorIndex();
+			if (resolved !== undefined) {
+				this.cursorIndex = this.text.length + resolved;
+			}
+		}
+
+		this.text += other.text;
+	}
+
+	public transform(handler: (text: string) => string) {
+		this.isTransformed = true;
+		const withCursor = this.ensureTextWithCursor();
+		if (this.cursorAtLineEnd && this.cursorIndex !== undefined) {
+			this.cursorIndex = handler(this.text.slice(0, this.cursorIndex)).length;
+		}
+
+		this.text = handler(this.text);
+		this.textWithCursor =
+			withCursor === undefined
+				? undefined
+				: this.cursorAtLineEnd
+					? this.text
+					: handler(withCursor);
+	}
+
+	/**
+	Apply a transform that may rewrite content, like `<Transform>`. `transformed` is the result of running the transform over the current text. The cursor is placed on the same grapheme number in `transformed`, so transforms are expected to keep each grapheme at its position.
+	*/
+	public setTransformedContent(transformed: string) {
+		const cursorIndex = this.cursorAtEnd
+			? undefined
+			: this.resolveCursorIndex();
+		if (cursorIndex !== undefined) {
+			this.cursorIndex = findGraphemeIndex(
+				transformed,
+				countGraphemes(this.text.slice(0, cursorIndex)),
+			);
+			this.cursorAtEnd = this.cursorIndex === undefined;
+		}
+
+		this.text = transformed;
+		this.textWithCursor = undefined;
+		this.cursorSequence = undefined;
+		this.cursorAtLineEnd = false;
+	}
+
+	public setCursorPosition() {
+		this.cursorIndex = undefined;
+		this.cursorAtEnd = true;
+	}
+
+	public locateCursorPosition(): CursorPosition | undefined {
+		if (this.cursorAtEnd) {
+			return getPositionWhen(this.text, () => false);
+		}
+
+		this.ensureTextWithCursor();
+		if (this.cursorAtLineEnd && this.cursorIndex !== undefined) {
+			return getPositionWhen(this.text.slice(0, this.cursorIndex), () => false);
+		}
+
+		const {cursorSequence, textWithCursor: withCursor} = this;
+		if (withCursor === undefined || cursorSequence === undefined) {
+			return undefined;
+		}
+
+		// NOTE: This works because the first chunk of the ansi
+		// sequence carries our ink+<HEX>://cursor emblem.
+		const valueToFind = getAnsiCursorToken(cursorSequence);
+		const {x, y, found} = getPositionWhen(
+			withoutEmptyMarkers(withCursor, valueToFind),
+			token => token.value === valueToFind,
+		);
+		return found ? {x, y} : undefined;
+	}
+}
+
+// A glyph wider than its box leaves the wrapper reopening the link at the end
+// of the previous row with nothing inside it.
+const withoutEmptyMarkers = (text: string, markerOpen: string) =>
+	text.replaceAll(markerOpen + cursorMarkerClose, '');
+
+const getPositionWhen = (
+	text: string,
+	isTokenMatched: (
+		token: AnsiToken | {type: 'grapheme'; value: string},
+	) => boolean,
+) => {
+	let x = 0;
+	let y = 0;
+	for (const {token} of iterateAnsiGraphemes(text)) {
+		if (isTokenMatched(token)) {
+			return {x, y, found: true};
+		}
+
+		if (token.value === '\n') {
+			x = 0;
+			++y;
+			continue;
+		}
+
+		if (token.type === 'grapheme') {
+			x += stringWidth(token.value);
+		}
+	}
+
+	return {x, y, found: false};
+};
+
+const countGraphemes = (text: string) => {
+	let count = 0;
+	for (const {token} of iterateAnsiGraphemes(text)) {
+		if (token.type === 'grapheme') {
+			++count;
+		}
+	}
+
+	return count;
+};
+
+const findGraphemeIndex = (text: string, graphemeNumber: number) => {
+	let count = 0;
+	for (const {index, token} of iterateAnsiGraphemes(text)) {
+		if (token.type !== 'grapheme') {
+			continue;
+		}
+
+		if (count === graphemeNumber) {
+			return index;
+		}
+
+		++count;
+	}
+
+	return undefined;
+};
+
+const getAnsiCursorToken = (linkString: string) => {
+	const firstItem = iterateAnsiGraphemes(linkString).next();
+	if (firstItem.done === true) {
+		throw new Error('No ansi found in link string?');
+	}
+
+	return firstItem.value.token.value;
 };

@@ -17,6 +17,7 @@ import render, {renderStaticOutput} from './renderer.js';
 import * as dom from './dom.js';
 import {
 	buildEraseFromCursor,
+	cursorPositionChanged,
 	hideCursorEscape,
 	showCursorEscape,
 } from './cursor-helpers.js';
@@ -208,6 +209,7 @@ export type Options = {
 	exitOnCtrlC: boolean;
 	patchConsole: boolean;
 	onRender?: (metrics: RenderMetrics) => void;
+	onCursorUpdated?: (cursor: CursorPosition | undefined) => void;
 	isScreenReaderEnabled?: boolean;
 	waitUntilExit?: () => Promise<unknown>;
 	maxFps?: number;
@@ -267,6 +269,13 @@ export type Options = {
 export default class Ink {
 	private readonly options: Options;
 	private readonly log: LogUpdate;
+	// Set by `useCursor`. Persists across frames until the hook changes it.
+	private hookCursorPosition: CursorPosition | undefined;
+	// Where the last rendered frame placed a `<Cursor />`, if any.
+	private componentCursorPosition: CursorPosition | undefined;
+	// How many `<Cursor />` elements are mounted, for detecting mixed modes.
+	private cursorElementCount = 0;
+	// The effective cursor position.
 	private cursorPosition: CursorPosition | undefined;
 	private readonly throttledLog:
 		LogUpdate | DebouncedFunc<(output: string) => void>;
@@ -370,9 +379,36 @@ export default class Ink {
 		this.unmount();
 	};
 
-	setCursorPosition = (position: CursorPosition | undefined): void => {
-		this.cursorPosition = position;
-		this.log.setCursorPosition(position);
+	setCursorPositionFromHook = (position: CursorPosition | undefined): void => {
+		// Only record it: `useCursor` clears and re-sets its position on every
+		// commit, so the effective position is resolved once per frame in
+		// `onRender`, where those intermediate values can't leak to
+		// `onCursorUpdated`.
+		this.hookCursorPosition = position;
+	};
+
+	registerCursorElement = (): (() => void) => {
+		this.cursorElementCount++;
+
+		let isRegistered = true;
+		return () => {
+			if (!isRegistered) {
+				return;
+			}
+
+			isRegistered = false;
+			this.cursorElementCount--;
+		};
+	};
+
+	// Must be called from a layout effect, after the commit phase when
+	// Cursor/useCursor register their existence/clean up for unmount
+	assertSingleCursorMode = (): void => {
+		if (this.cursorElementCount > 0 && this.hookCursorPosition !== undefined) {
+			throw new Error(
+				'Mixing cursor modes: `useCursor` and `<Cursor />` cannot control the cursor at the same time. Pass `undefined` to `setCursorPosition` while a `<Cursor />` is rendered.',
+			);
+		}
 	};
 
 	// Must stay referentially stable across `render()` calls: it feeds into App's
@@ -540,11 +576,15 @@ export default class Ink {
 				!this.rootNode.isStaticDirty);
 
 		const startTime = performance.now();
-		const {output, outputHeight, staticOutput} = render(
+		const {output, outputHeight, staticOutput, cursorPosition} = render(
 			this.rootNode,
 			this.isScreenReaderEnabled,
 			!isStaticOutputAlreadyWritten,
 		);
+
+		this.componentCursorPosition = cursorPosition;
+		const hasCursorChanged = this.updateCursorPosition();
+		const {cursorPosition: framePosition} = this;
 
 		// The time it took to collect the pending <Static> output belongs to the frame that writes it.
 		const renderTime =
@@ -563,6 +603,20 @@ export default class Ink {
 			this.options.onRender?.({renderTime});
 		} finally {
 			this.isPainting = wasPainting;
+		}
+
+		// Fired once the frame is written, so an `unmount()` from the callback
+		// cannot interleave with this frame's output. A render nested in this one
+		// (a `rerender()` from `options.onRender` without deferred paints) that
+		// moved the cursor has already reported the newer position, so skip the
+		// superseded one instead of reporting the newer one twice.
+		if (
+			hasCursorChanged &&
+			this.cursorPosition === framePosition &&
+			!this.isUnmounting &&
+			!this.isUnmounted
+		) {
+			this.options.onCursorUpdated?.(framePosition);
 		}
 	};
 
@@ -908,6 +962,20 @@ export default class Ink {
 
 		this.writeBestEffort(this.options.stdout, enterAlternativeScreenAtHome);
 		this.writeBestEffort(this.options.stdout, hideCursorEscape);
+	}
+
+	// Called once per frame from `onRender`, after the commit has settled.
+	private updateCursorPosition(): boolean {
+		// Prefer the hook. Both being set in the same frame is reported by
+		// `assertSingleCursorMode`.
+		const position = this.hookCursorPosition ?? this.componentCursorPosition;
+		if (!cursorPositionChanged(this.cursorPosition, position)) {
+			return false;
+		}
+
+		this.cursorPosition = position ? {...position} : undefined;
+		this.log.setCursorPosition(this.cursorPosition);
+		return true;
 	}
 
 	private resolveInteractiveOption(interactive: boolean | undefined): boolean {
@@ -1283,7 +1351,9 @@ export default class Ink {
 					renderThrottleMs={this.renderThrottleMs}
 					writeToStdout={this.writeToStdout}
 					writeToStderr={this.writeToStderr}
-					setCursorPosition={this.setCursorPosition}
+					setCursorPosition={this.setCursorPositionFromHook}
+					registerCursorElement={this.registerCursorElement}
+					assertSingleCursorMode={this.assertSingleCursorMode}
 					onExit={this.handleAppExit}
 					onWaitUntilRenderFlush={this.waitUntilRenderFlush}
 					onSuspendTerminal={this.suspendTerminal}
