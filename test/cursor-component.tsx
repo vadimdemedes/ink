@@ -16,6 +16,7 @@ import {
 	type CursorPosition,
 	renderToString,
 	Transform,
+	Static,
 	useCursor,
 } from '../src/index.js';
 import {homeAndEraseDown} from '../src/ink.js';
@@ -2082,4 +2083,145 @@ test('<Cursor /> is not captured by an ink://cursor link in user text', async (t
 			t.assert.deepStrictEqual(getLastCursor(), {x: 6, y: 0});
 		},
 	);
+});
+
+for (const isIncrementalRendering of [false, true]) {
+	test(`alternateScreen: unmount() from onCursorUpdated fires once and writes nothing after leaving (incrementalRendering: ${isIncrementalRendering})`, async (t: TestContext) => {
+		const stdout = createStdout(20);
+		let calls = 0;
+		const instance = render(<Text>plain</Text>, {
+			stdout,
+			stdin: createStdin(),
+			interactive: true,
+			alternateScreen: true,
+			incrementalRendering: isIncrementalRendering,
+			onCursorUpdated() {
+				calls++;
+				instance.unmount();
+			},
+		});
+		await instance.waitUntilRenderFlush();
+
+		instance.rerender(
+			<Text>
+				plain
+				<Cursor />
+			</Text>,
+		);
+		await instance.waitUntilRenderFlush();
+
+		t.assert.strictEqual(calls, 1);
+		const writes = getWriteCalls(stdout);
+		const leaveIndex = writes.lastIndexOf(ansiEscapes.exitAlternativeScreen);
+		t.assert.ok(leaveIndex >= 0);
+		t.assert.strictEqual(
+			stripAnsi(writes.slice(leaveIndex + 1).join('')).includes('plain'),
+			false,
+		);
+	});
+}
+
+test('onCursorUpdated fires after <Static> output is written, which is not dropped or duplicated when the callback unmounts', async (t: TestContext) => {
+	const stdout = createStdout(20);
+	let calls = 0;
+	const tree = (items: string[], hasCursor: boolean) => (
+		<>
+			<Static items={items}>{item => <Text key={item}>{item}</Text>}</Static>
+			<Text>
+				live
+				{hasCursor && <Cursor />}
+			</Text>
+		</>
+	);
+
+	const instance = render(tree([], false), {
+		stdout,
+		stdin: createStdin(),
+		interactive: true,
+		onCursorUpdated() {
+			calls++;
+			instance.unmount();
+		},
+	});
+	await instance.waitUntilRenderFlush();
+
+	instance.rerender(tree(['static-line'], true));
+	await instance.waitUntilRenderFlush();
+
+	t.assert.strictEqual(calls, 1);
+	const output = stripAnsi(getWriteCalls(stdout).join(''));
+	t.assert.strictEqual(output.split('static-line').length - 1, 1);
+});
+
+test('onCursorUpdated does not fire for a plain unmount, which still positions the cursor in the final frame', async (t: TestContext) => {
+	const stdout = createStdout(20);
+	const updates: Array<CursorPosition | undefined> = [];
+	const instance = render(
+		<Text>
+			ab
+			<Cursor />
+		</Text>,
+		{
+			stdout,
+			stdin: createStdin(),
+			interactive: true,
+			onCursorUpdated(cursor) {
+				updates.push(cursor);
+			},
+		},
+	);
+	await instance.waitUntilRenderFlush();
+	t.assert.deepStrictEqual(updates, [{x: 2, y: 0}]);
+
+	instance.rerender(
+		<Text>
+			abc
+			<Cursor />
+		</Text>,
+	);
+	instance.unmount();
+
+	t.assert.deepStrictEqual(updates, [{x: 2, y: 0}]);
+	t.assert.ok(getWriteCalls(stdout).join('').includes(showCursorEscape));
+});
+
+test('onCursorUpdated reports a cursor moved by a render nested in onRender once, in order', async (t: TestContext) => {
+	const stdout = createStdout(20);
+	const updates: Array<CursorPosition | undefined> = [];
+	let shouldRerender = false;
+	const tree = (text: string) => (
+		<Text>
+			{text}
+			<Cursor />
+		</Text>
+	);
+	const instance = render(tree('abc'), {
+		stdout,
+		stdin: createStdin(),
+		debug: true,
+		onRender() {
+			if (!shouldRerender) {
+				return;
+			}
+
+			shouldRerender = false;
+			instance.rerender(tree('abcd'));
+		},
+		onCursorUpdated(cursor) {
+			updates.push(cursor);
+		},
+	});
+	await instance.waitUntilRenderFlush();
+
+	// The resize paints outside a commit, so the `rerender()` from `onRender` paints nested in it.
+	shouldRerender = true;
+	stdout.columns = 2;
+	stdout.emit('resize');
+	await instance.waitUntilRenderFlush();
+
+	t.assert.deepStrictEqual(updates, [
+		{x: 3, y: 0},
+		{x: 2, y: 1},
+	]);
+	instance.unmount();
 });

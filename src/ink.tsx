@@ -583,7 +583,8 @@ export default class Ink {
 		);
 
 		this.componentCursorPosition = cursorPosition;
-		this.updateCursorPosition();
+		const hasCursorChanged = this.updateCursorPosition();
+		const {cursorPosition: framePosition} = this;
 
 		// The time it took to collect the pending <Static> output belongs to the frame that writes it.
 		const renderTime =
@@ -602,6 +603,20 @@ export default class Ink {
 			this.options.onRender?.({renderTime});
 		} finally {
 			this.isPainting = wasPainting;
+		}
+
+		// Fired once the frame is written, so an `unmount()` from the callback
+		// cannot interleave with this frame's output. A render nested in this one
+		// (a `rerender()` from `options.onRender` without deferred paints) that
+		// moved the cursor has already reported the newer position, so skip the
+		// superseded one instead of reporting the newer one twice.
+		if (
+			hasCursorChanged &&
+			this.cursorPosition === framePosition &&
+			!this.isUnmounting &&
+			!this.isUnmounted
+		) {
+			this.options.onCursorUpdated?.(framePosition);
 		}
 	};
 
@@ -950,17 +965,17 @@ export default class Ink {
 	}
 
 	// Called once per frame from `onRender`, after the commit has settled.
-	private updateCursorPosition(): void {
+	private updateCursorPosition(): boolean {
 		// Prefer the hook. Both being set in the same frame is reported by
 		// `assertSingleCursorMode`.
 		const position = this.hookCursorPosition ?? this.componentCursorPosition;
 		if (!cursorPositionChanged(this.cursorPosition, position)) {
-			return;
+			return false;
 		}
 
-		this.options.onCursorUpdated?.(position);
 		this.cursorPosition = position;
 		this.log.setCursorPosition(position);
+		return true;
 	}
 
 	private resolveInteractiveOption(interactive: boolean | undefined): boolean {
