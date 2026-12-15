@@ -973,8 +973,8 @@ export default class Ink {
 			return false;
 		}
 
-		this.cursorPosition = position;
-		this.log.setCursorPosition(position);
+		this.cursorPosition = position ? {...position} : undefined;
+		this.log.setCursorPosition(this.cursorPosition);
 		return true;
 	}
 
