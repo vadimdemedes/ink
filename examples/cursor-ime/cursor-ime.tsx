@@ -8,6 +8,7 @@ import {
 	useInput,
 	useCursor,
 	useWindowSize,
+	type Key,
 } from '../../src/index.js';
 
 const segmenter = new Intl.Segmenter(undefined, {granularity: 'grapheme'});
@@ -42,82 +43,94 @@ const wrappedPosition = (text: string, offset: number, columns: number) => {
 	return {x: stringWidth(rows[y]!.slice(0, rowOffset)), y};
 };
 
+type State = {
+	text: string;
+	// A string index that always sits on a grapheme boundary.
+	cursor: number;
+	mode: 'insert' | 'normal';
+};
+
+// Several keys can arrive before the next render, so each key is applied to the state the previous key left, mode included.
+const applyKey = (previous: State, input: string, key: Key): State => {
+	if (key.escape) {
+		return {...previous, mode: 'normal'};
+	}
+
+	// Escape followed by a key in the same write arrives as that key with `meta` set, the same as Alt and the key. Apply Escape, then the key.
+	if (key.meta) {
+		return applyKey({...previous, mode: 'normal'}, input, {
+			...key,
+			meta: false,
+		});
+	}
+
+	if (key.leftArrow) {
+		return {
+			...previous,
+			cursor: previousBoundary(previous.text, previous.cursor),
+		};
+	}
+
+	if (key.rightArrow) {
+		return {
+			...previous,
+			cursor: boundaryAtOrAfter(
+				previous.text,
+				Math.min(previous.cursor + 1, previous.text.length),
+			),
+		};
+	}
+
+	// Normal mode only moves the cursor and switches to insert mode on `i`. Text after the `i` in the same input is typed in insert mode.
+	if (previous.mode === 'normal') {
+		const index = input.indexOf('i');
+		return index === -1 || key.ctrl
+			? previous
+			: applyKey({...previous, mode: 'insert'}, input.slice(index + 1), key);
+	}
+
+	if (key.backspace) {
+		const start = previousBoundary(previous.text, previous.cursor);
+		const nextText =
+			previous.text.slice(0, start) + previous.text.slice(previous.cursor);
+		return {
+			...previous,
+			text: nextText,
+			// Removing a grapheme can join the ones around it, for example a letter between an emoji and a skin tone modifier.
+			cursor: boundaryAtOrAfter(nextText, start),
+		};
+	}
+
+	// Pasted text can contain tabs and newlines. Wrapping rewrites them, which would break the cursor lookup, so this single-line input drops them. That also drops Enter.
+	const printable = input.replaceAll(/\p{Control}/gu, '');
+
+	if (printable === '' || key.ctrl) {
+		return previous;
+	}
+
+	const nextText =
+		previous.text.slice(0, previous.cursor) +
+		printable +
+		previous.text.slice(previous.cursor);
+	return {
+		...previous,
+		text: nextText,
+		// The input can join the grapheme after it, for example a regional indicator typed before another one.
+		cursor: boundaryAtOrAfter(nextText, previous.cursor + printable.length),
+	};
+};
+
 function App() {
-	// `cursor` is a string index that always sits on a grapheme boundary.
-	const [state, setState] = useState({text: '', cursor: 0});
-	const {text, cursor} = state;
-	const [mode, setMode] = useState<'insert' | 'normal'>('insert');
+	const [state, setState] = useState<State>({
+		text: '',
+		cursor: 0,
+		mode: 'insert',
+	});
+	const {text, cursor, mode} = state;
 	const {columns} = useWindowSize();
 
-	// Several keys can arrive before the next render, so every edit is computed from the previous state.
 	useInput((input, key) => {
-		if (key.escape) {
-			setMode('normal');
-			return;
-		}
-
-		if (mode === 'normal' && input === 'i') {
-			setMode('insert');
-			return;
-		}
-
-		if (key.leftArrow) {
-			setState(previous => ({
-				...previous,
-				cursor: previousBoundary(previous.text, previous.cursor),
-			}));
-			return;
-		}
-
-		if (key.rightArrow) {
-			setState(previous => ({
-				...previous,
-				cursor: boundaryAtOrAfter(
-					previous.text,
-					Math.min(previous.cursor + 1, previous.text.length),
-				),
-			}));
-			return;
-		}
-
-		// Normal mode only moves the cursor.
-		if (mode === 'normal') {
-			return;
-		}
-
-		if (key.backspace) {
-			setState(previous => {
-				const start = previousBoundary(previous.text, previous.cursor);
-				const nextText =
-					previous.text.slice(0, start) + previous.text.slice(previous.cursor);
-				return {
-					text: nextText,
-					// Removing a grapheme can join the ones around it, for example a letter between an emoji and a skin tone modifier.
-					cursor: boundaryAtOrAfter(nextText, start),
-				};
-			});
-			return;
-		}
-
-		// Pasted text can contain tabs and newlines. Wrapping rewrites them, which would break the cursor lookup, so this single-line input drops them. That also drops Enter.
-		const printable = input.replaceAll(/\p{Control}/gu, '');
-
-		if (printable !== '' && !key.ctrl && !key.meta) {
-			setState(previous => {
-				const nextText =
-					previous.text.slice(0, previous.cursor) +
-					printable +
-					previous.text.slice(previous.cursor);
-				return {
-					text: nextText,
-					// The input can join the grapheme after it, for example a regional indicator typed before another one.
-					cursor: boundaryAtOrAfter(
-						nextText,
-						previous.cursor + printable.length,
-					),
-				};
-			});
-		}
+		setState(previous => applyKey(previous, input, key));
 	});
 
 	const heading = `Type Korean, left/right arrows move the cursor, Esc and i switch between normal and insert mode (Ctrl+C to exit). Mode: ${mode}`;
