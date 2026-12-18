@@ -23,6 +23,8 @@ This is essential for IME (Input Method Editor) support, where the composing cha
 
 Pass the cursor state on every render. When the component unmounts, the cursor is hidden and, if it set the cursor shape, the terminal's own shape is restored.
 
+Keep one `useCursor()` call mounted and update its options when focus changes, instead of moving the hook between components. Moving it between sibling components can hide the cursor.
+
 `useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to hide the cursor.
 */
 const useCursor = (options?: Options) => {

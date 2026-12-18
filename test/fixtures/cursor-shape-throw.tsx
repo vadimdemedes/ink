@@ -23,7 +23,7 @@ function App() {
 	return isCrashing ? <Crash /> : <Text>Hello World</Text>;
 }
 
-const app = render(<App />);
+const app = render(<App />, {interactive: true});
 
 try {
 	await app.waitUntilExit();

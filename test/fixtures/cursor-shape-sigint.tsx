@@ -6,7 +6,7 @@ function App() {
 	return <Text>Hello World</Text>;
 }
 
-render(<App />);
+render(<App />, {interactive: true});
 
 // Keep the process alive, so it can only exit from the signal.
 setInterval(() => {}, 1000);
