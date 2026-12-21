@@ -88,6 +88,24 @@ const keyName: Record<string, string> = {
 	Od: 'left',
 	Oe: 'clear',
 
+	/* Legacy application keypad (ESC O p .. ESC O y, ESC O M = Enter) */
+	Op: '0',
+	Oq: '1',
+	Or: '2',
+	Os: '3',
+	Ot: '4',
+	Ou: '5',
+	Ov: '6',
+	Ow: '7',
+	Ox: '8',
+	Oy: '9',
+	OM: 'return',
+	On: '.',
+	Oo: '/',
+	Oj: '*',
+	Om: '-',
+	Ok: '+',
+
 	'[2^': 'insert',
 	'[3^': 'delete',
 	'[5^': 'pageup',
@@ -240,23 +258,23 @@ const kittyCodepointNames: Record<number, string> = {
 	57396: 'f33',
 	57397: 'f34',
 	57398: 'f35',
-	57399: 'kp0',
-	57400: 'kp1',
-	57401: 'kp2',
-	57402: 'kp3',
-	57403: 'kp4',
-	57404: 'kp5',
-	57405: 'kp6',
-	57406: 'kp7',
-	57407: 'kp8',
-	57408: 'kp9',
-	57409: 'kpdecimal',
-	57410: 'kpdivide',
-	57411: 'kpmultiply',
-	57412: 'kpsubtract',
-	57413: 'kpadd',
-	57415: 'kpequal',
-	57416: 'kpseparator',
+	57399: '0',
+	57400: '1',
+	57401: '2',
+	57402: '3',
+	57403: '4',
+	57404: '5',
+	57405: '6',
+	57406: '7',
+	57407: '8',
+	57408: '9',
+	57409: '.',
+	57410: '/',
+	57411: '*',
+	57412: '-',
+	57413: '+',
+	57415: '=',
+	57416: ',',
 	57417: 'left',
 	57418: 'right',
 	57419: 'up',
@@ -367,7 +385,12 @@ const parseKittyKeypress = (s: string): ParsedKey | null => {
 		isPrintable = true;
 	} else if (kittyCodepointNames[codepoint]) {
 		name = kittyCodepointNames[codepoint]!;
-		isPrintable = false;
+		// Keypad digit and operator keys produce the same character as the
+		// main keyboard, so mark them printable and let `text` below carry it.
+		isPrintable =
+			(codepoint >= 57399 && codepoint <= 57413) ||
+			codepoint === 57415 ||
+			codepoint === 57416;
 	} else if (
 		codepoint < 32 ||
 		(codepoint >= 127 && codepoint <= 159) ||
@@ -385,7 +408,8 @@ const parseKittyKeypress = (s: string): ParsedKey | null => {
 	// provided by the protocol, so keys like space and return produce their
 	// expected text input (' ' and '\r' respectively).
 	if (isPrintable && !text) {
-		text = safeFromCodePoint(codepoint);
+		text =
+			name && name.length === 1 ? name : safeFromCodePoint(codepoint);
 	}
 
 	return {
