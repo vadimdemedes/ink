@@ -215,8 +215,8 @@ test('kitty alternate key codes preserve the primary key event', (t: TestContext
 
 test('kitty keypad associated text is printable input', (t: TestContext) => {
 	for (const [sequence, name, text] of [
-		['\u{1B}[57399;129;48u', 'kp0', '0'],
-		['\u{1B}[57413;1;43u', 'kpadd', '+'],
+		['\u{1B}[57399;129;48u', '0', '0'],
+		['\u{1B}[57413;1;43u', '+', '+'],
 	] as const) {
 		const key = parseKeypress(sequence);
 
@@ -472,4 +472,68 @@ test('legacy xterm modifier parameters set Meta and Ctrl', (t: TestContext) => {
 		ctrl: true,
 		shift: false,
 	});
+});
+
+test('kitty keypad keys resolve to main-keyboard characters', (t: TestContext) => {
+	const cases = [
+		[57399, '0'],
+		[57400, '1'],
+		[57401, '2'],
+		[57402, '3'],
+		[57403, '4'],
+		[57404, '5'],
+		[57405, '6'],
+		[57406, '7'],
+		[57407, '8'],
+		[57408, '9'],
+		[57409, '.'],
+		[57410, '/'],
+		[57411, '*'],
+		[57412, '-'],
+		[57413, '+'],
+		[57415, '='],
+		[57416, ','],
+	] as const;
+	for (const [codepoint, character] of cases) {
+		t.assert.partialDeepStrictEqual(
+			parseKeypress(`\u{1B}[${codepoint}u`),
+			{name: character, isPrintable: true, text: character},
+			`keypad codepoint ${codepoint}`,
+		);
+	}
+	t.assert.partialDeepStrictEqual(parseKeypress('\u{1B}[57414u'), {
+		name: 'return',
+	});
+	t.assert.partialDeepStrictEqual(parseKeypress('\u{1B}[57417u'), {
+		name: 'left',
+		isPrintable: false,
+	});
+});
+
+test('legacy application keypad (SS3) keys resolve to characters', (t: TestContext) => {
+	const cases = [
+		['p', '0'],
+		['q', '1'],
+		['r', '2'],
+		['s', '3'],
+		['t', '4'],
+		['u', '5'],
+		['v', '6'],
+		['w', '7'],
+		['x', '8'],
+		['y', '9'],
+		['M', 'return'],
+		['n', '.'],
+		['o', '/'],
+		['j', '*'],
+		['m', '-'],
+		['k', '+'],
+	] as const;
+	for (const [letter, name] of cases) {
+		t.assert.partialDeepStrictEqual(
+			parseKeypress(`\u{1B}O${letter}`),
+			{name},
+			`SS3 keypad ${letter}`,
+		);
+	}
 });
