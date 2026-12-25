@@ -168,6 +168,9 @@ const settleThrottle = (
 	}
 };
 
+// Set while any instance paints from inside React, right before passive effects. A stdout write or `onRender` can call back into Ink there, for this or another instance, but React must not be flushed again until it is done.
+let isPaintingInsideReact = false;
+
 // Mounted instances share one `exit` listener, added with the first and removed with the last, so that many instances do not add up to a `MaxListenersExceededWarning`.
 const mountedInstances = new Set<Ink>();
 
@@ -483,18 +486,24 @@ export default class Ink {
 	};
 
 	// React runs the passive effects of a sync commit (`render()`, `rerender()`, input) before control returns to Ink. They can block, for example on a child process, so the frame is painted ahead of them.
-	paintBeforePassiveEffects = (): void => {
-		// A sync update that is pending here comes from a layout effect, and the frame from before it must not be written.
+	paintBeforePassiveEffects = (): boolean => {
+		// The commit queued another sync update, usually from a layout effect. The frame from before it must not be written.
 		if (this.hasPendingSyncWork()) {
-			return;
+			return false;
 		}
 
+		const wasPaintingInsideReact = isPaintingInsideReact;
+		isPaintingInsideReact = true;
 		try {
 			this.flushDeferredRender();
 		} catch (error) {
 			// React can't recover from an error thrown here, so the flush that follows the commit throws it.
 			this.deferredRenderError = {error};
+		} finally {
+			isPaintingInsideReact = wasPaintingInsideReact;
 		}
+
+		return true;
 	};
 
 	flushDeferredRender = (): void => {
@@ -982,9 +991,9 @@ export default class Ink {
 
 	private hasPendingSyncWork(): boolean {
 		const {pendingLanes = 0} = this.container as {pendingLanes?: number};
-		// React's `SyncHydrationLane` and `SyncLane`.
+		// React's `SyncLane`.
 		// eslint-disable-next-line no-bitwise
-		return (pendingLanes & 0b11) !== 0;
+		return (pendingLanes & 0b10) !== 0;
 	}
 
 	private async awaitNextRender(): Promise<void> {
@@ -1337,8 +1346,10 @@ export default class Ink {
 				reconciler.updateContainerSync(tree, this.container, null, noop);
 				reconciler.flushSyncWork();
 			} finally {
-				// Paint now, so the frame is on stdout when `render()` returns.
-				this.flushDeferredRender();
+				// Paint now, so the frame is on stdout when `render()` returns. From inside a paint in React the update is not committed yet, so its own commit paints it.
+				if (!isPaintingInsideReact) {
+					this.flushDeferredRender();
+				}
 			}
 		}
 	}
@@ -1569,7 +1580,11 @@ export default class Ink {
 		if (this.options.concurrent) {
 			reconciler.updateContainerSync(null, this.container, null, noop);
 			reconciler.flushSyncWork();
-			concurrentReconciler.flushPassiveEffects?.();
+			// From inside a paint in React, the passive effects are about to run anyway.
+			if (!isPaintingInsideReact) {
+				concurrentReconciler.flushPassiveEffects?.();
+			}
+
 			finishUnmount();
 		} else {
 			// Legacy mode: use updateContainerSync + flushSyncWork (sync)

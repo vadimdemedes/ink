@@ -2414,9 +2414,15 @@ test('an error from the paint before the passive effects is thrown from render()
 
 		return (
 			<Transform
-				transform={() => {
+				transform={text => {
 					transformRuns++;
-					throw new Error('transform failed');
+
+					// Only once, so the instance `render()` never returned does not throw again when the process exits.
+					if (transformRuns === 1) {
+						throw new Error('transform failed');
+					}
+
+					return text;
 				}}
 			>
 				<Text>first</Text>
@@ -2442,4 +2448,183 @@ test('an error from the paint before the passive effects is thrown from render()
 		unmount();
 	});
 	t.assert.ok(toRenderedOutput(writes).includes('second'));
+});
+
+test('unmount() from inside the paint before the passive effects runs every effect cleanup and keeps React working - concurrent', async (t: TestContext) => {
+	const {stdout} = createCapturedWritableTtyStdout();
+	const stdin = createStdin();
+	const events: string[] = [];
+
+	function Test() {
+		const [key, setKey] = useState('');
+
+		useInput(input => {
+			setKey(input);
+		});
+
+		useEffect(() => {
+			events.push(`mount ${key}`);
+
+			return () => {
+				events.push(`cleanup ${key}`);
+			};
+		}, [key]);
+
+		return <Text>key={key}</Text>;
+	}
+
+	const instance = render(<Test />, {
+		stdout,
+		stdin,
+		interactive: true,
+		concurrent: true,
+		maxFps: 1000,
+		onRender() {
+			if (!isArmed) {
+				return;
+			}
+
+			isArmed = false;
+			instance.unmount();
+		},
+	});
+	let isArmed = false;
+	await instance.waitUntilRenderFlush();
+	await delay(5);
+
+	isArmed = true;
+	emitReadable(stdin, 'x');
+	await instance.waitUntilExit();
+
+	t.assert.deepStrictEqual(events, [
+		'mount ',
+		'cleanup ',
+		'mount x',
+		'cleanup x',
+	]);
+
+	const other = createCapturedWritableTtyStdout();
+	const {unmount} = render(<Text>later</Text>, {
+		stdout: other.stdout,
+		interactive: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+	t.assert.ok(toRenderedOutput(other.writes).includes('later'));
+});
+
+for (const isConcurrent of [false, true]) {
+	test(`the frame is on stdout before a passive effect that follows a layout effect update without output - ${isConcurrent ? 'concurrent' : 'legacy'}`, async (t: TestContext) => {
+		const {stdout, writes} = createCapturedWritableTtyStdout();
+		const seen: boolean[] = [];
+
+		function Installer() {
+			const [isReady, setIsReady] = useState(false);
+
+			useLayoutEffect(() => {
+				setIsReady(true);
+			}, []);
+
+			useEffect(() => {
+				if (isReady) {
+					seen.push(toRenderedOutput(writes).includes('Installing'));
+				}
+			}, [isReady]);
+
+			return null;
+		}
+
+		const {unmount, waitUntilRenderFlush} = render(
+			<>
+				<Text>Installing</Text>
+				<Installer />
+			</>,
+			{stdout, interactive: true, concurrent: isConcurrent},
+		);
+		t.after(() => {
+			unmount();
+		});
+		await waitUntilRenderFlush();
+
+		t.assert.deepStrictEqual(seen, [true]);
+	});
+}
+
+test('a rerender() of another instance from inside the paint before the passive effects does not write its frame from before a layout effect update', async (t: TestContext) => {
+	const first = createCapturedWritableTtyStdout();
+	const second = createCapturedWritableTtyStdout();
+
+	function Measured({step}: {readonly step: number}) {
+		const [measured, setMeasured] = useState(0);
+
+		useLayoutEffect(() => {
+			setMeasured(step);
+		}, [step]);
+
+		useEffect(() => {}, [step]);
+
+		return (
+			<Text>
+				step={step} measured={measured}
+			</Text>
+		);
+	}
+
+	const other = render(<Measured step={1} />, {
+		stdout: second.stdout,
+		interactive: true,
+		isScreenReaderEnabled: true,
+	});
+	const {unmount} = render(<Measured step={0} />, {
+		stdout: first.stdout,
+		interactive: true,
+		onRender() {
+			other.rerender(<Measured step={2} />);
+		},
+	});
+	t.after(() => {
+		unmount();
+		other.unmount();
+	});
+	await other.waitUntilRenderFlush();
+
+	const output = toRenderedOutput(second.writes);
+	t.assert.ok(output.includes('step=2 measured=2'));
+	t.assert.ok(!output.includes('step=2 measured=1'));
+});
+
+test('<Static> items are written once when a later frame is painted before the passive effects', async (t: TestContext) => {
+	const {stdout, writes} = createCapturedWritableTtyStdout();
+	const items = ['one', 'two'];
+	const seen: boolean[] = [];
+
+	function Test({step}: {readonly step: number}) {
+		useEffect(() => {
+			seen.push(toRenderedOutput(writes).includes(`step=${step}`));
+		}, [step]);
+
+		return (
+			<>
+				<Static items={items}>{item => <Text key={item}>{item}</Text>}</Static>
+				<Text>step={step}</Text>
+			</>
+		);
+	}
+
+	const {rerender, unmount, waitUntilExit, waitUntilRenderFlush} = render(
+		<Test step={1} />,
+		{stdout, interactive: true, maxFps: 1000},
+	);
+	await waitUntilRenderFlush();
+	await delay(5);
+	rerender(<Test step={2} />);
+	// `<Static>` drops the items it wrote in a layout effect, so the first frame waits for that update.
+	t.assert.deepStrictEqual(seen, [false, true]);
+
+	unmount();
+	await waitUntilExit();
+	const output = toRenderedOutput(writes);
+	t.assert.strictEqual(countOccurrences(output, 'one'), 1);
+	t.assert.strictEqual(countOccurrences(output, 'two'), 1);
 });
