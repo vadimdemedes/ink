@@ -3,6 +3,7 @@ import {Writable} from 'node:stream';
 import test, {type TestContext} from 'node:test';
 import React, {Activity, useEffect, useLayoutEffect, useState} from 'react';
 import stripAnsi from 'strip-ansi';
+import delay from 'delay';
 import FakeTimers from '@sinonjs/fake-timers';
 import {
 	render,
@@ -2254,4 +2255,191 @@ test('exit() from a layout effect with a trailing throttled paint pending writes
 			'count=3\nline\nline',
 		]);
 	});
+});
+
+// Records what is on stdout at the moment a passive effect starts, which is what stays on screen while that effect blocks.
+for (const isConcurrent of [false, true]) {
+	const mode = isConcurrent ? 'concurrent' : 'legacy';
+
+	test(`the frame of a commit is on stdout before its passive effects run - ${mode}`, async (t: TestContext) => {
+		const {stdout, writes} = createCapturedWritableTtyStdout();
+		const stdin = createStdin();
+		const seen: string[] = [];
+
+		function Test({label}: {readonly label: string}) {
+			const [key, setKey] = useState('');
+			const text = `${label}${key}`;
+
+			useInput(input => {
+				setKey(input);
+			});
+
+			useEffect(() => {
+				seen.push(`${text}: ${toRenderedOutput(writes).includes(`[${text}]`)}`);
+			}, [text]);
+
+			return <Text>[{text}]</Text>;
+		}
+
+		const {rerender, unmount, waitUntilRenderFlush} = render(
+			<Test label="mount" />,
+			{
+				stdout,
+				stdin,
+				interactive: true,
+				concurrent: isConcurrent,
+				maxFps: 1000,
+			},
+		);
+		t.after(() => {
+			unmount();
+		});
+		await waitUntilRenderFlush();
+		await delay(5);
+
+		rerender(<Test label="rerender" />);
+		await waitUntilRenderFlush();
+		await delay(5);
+
+		emitReadable(stdin, 'x');
+		await waitUntilRenderFlush();
+
+		t.assert.deepStrictEqual(seen, [
+			'mount: true',
+			'rerender: true',
+			'rerenderx: true',
+		]);
+	});
+
+	test(`a layout effect update is not painted early when the commit also has a passive effect - ${mode}`, async (t: TestContext) => {
+		const {stdout, writes} = createCapturedWritableTtyStdout();
+
+		function Test({step}: {readonly step: number}) {
+			const [measured, setMeasured] = useState(0);
+
+			useLayoutEffect(() => {
+				setMeasured(step);
+			}, [step]);
+
+			useEffect(() => {}, [step]);
+
+			return (
+				<Text>
+					step={step} measured={measured}
+				</Text>
+			);
+		}
+
+		const {rerender, unmount, waitUntilRenderFlush} = render(
+			<Test step={1} />,
+			{stdout, interactive: true, concurrent: isConcurrent, maxFps: 1000},
+		);
+		t.after(() => {
+			unmount();
+		});
+		await waitUntilRenderFlush();
+		await delay(5);
+		rerender(<Test step={2} />);
+		await waitUntilRenderFlush();
+
+		const output = toRenderedOutput(writes);
+		t.assert.ok(output.includes('step=1 measured=1'));
+		t.assert.ok(output.includes('step=2 measured=2'));
+		t.assert.ok(!output.includes('step=1 measured=0'));
+		t.assert.ok(!output.includes('step=2 measured=1'));
+	});
+}
+
+test('a layout effect update is not painted early when a passive effect of an update from outside React calls rerender()', async (t: TestContext) => {
+	const {stdout, writes} = createCapturedWritableTtyStdout();
+	let startUpdate!: () => void;
+
+	function Test({step}: {readonly step: number}) {
+		const [measured, setMeasured] = useState(0);
+		const [isStarted, setIsStarted] = useState(false);
+		startUpdate = () => {
+			setIsStarted(true);
+		};
+
+		useLayoutEffect(() => {
+			setMeasured(step);
+		}, [step]);
+
+		// React runs this effect from its scheduler, and commits the `rerender()` before it leaves the priority of passive effects.
+		useEffect(() => {
+			if (isStarted) {
+				instance.rerender(<Test step={2} />);
+			}
+		}, [isStarted]);
+
+		// The commit that has the layout effect update needs a passive effect too.
+		useEffect(() => {}, [step]);
+
+		return (
+			<Text>
+				step={step} measured={measured}
+			</Text>
+		);
+	}
+
+	const instance = render(<Test step={1} />, {
+		stdout,
+		interactive: true,
+		// This mode has no throttle, which would hold an early paint back until the update is in.
+		isScreenReaderEnabled: true,
+	});
+	t.after(() => {
+		instance.unmount();
+	});
+
+	await instance.waitUntilRenderFlush();
+	await delay(5);
+	startUpdate();
+	await delay(20);
+	await instance.waitUntilRenderFlush();
+
+	const output = toRenderedOutput(writes);
+	t.assert.ok(output.includes('step=2 measured=2'));
+	t.assert.ok(!output.includes('step=2 measured=1'));
+});
+
+test('an error from the paint before the passive effects is thrown from render(), and other instances keep rendering', (t: TestContext) => {
+	let effectRuns = 0;
+	let transformRuns = 0;
+
+	function Test() {
+		useEffect(() => {
+			effectRuns++;
+		}, []);
+
+		return (
+			<Transform
+				transform={() => {
+					transformRuns++;
+					throw new Error('transform failed');
+				}}
+			>
+				<Text>first</Text>
+			</Transform>
+		);
+	}
+
+	t.assert.throws(
+		() => {
+			render(<Test />, {
+				stdout: createCapturedWritableTtyStdout().stdout,
+				interactive: true,
+			});
+		},
+		{message: 'transform failed'},
+	);
+	t.assert.strictEqual(effectRuns, 1);
+	t.assert.strictEqual(transformRuns, 1);
+
+	const {stdout, writes} = createCapturedWritableTtyStdout();
+	const {unmount} = render(<Text>second</Text>, {stdout, interactive: true});
+	t.after(() => {
+		unmount();
+	});
+	t.assert.ok(toRenderedOutput(writes).includes('second'));
 });

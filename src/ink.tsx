@@ -300,6 +300,8 @@ export default class Ink {
 	private hasPendingThrottledRender = false;
 	// Set when a commit asked for a paint that has not run yet. The paint waits until React has flushed the updates scheduled by that commit's layout effects, so the frame from before those updates is never written. It renders whatever the tree holds by then.
 	private deferredRender?: 'throttled' | 'immediate';
+	// An error from a paint that ran inside React, kept until the next flush can throw it.
+	private deferredRenderError?: {error: unknown};
 	// Set while a frame is being written.
 	private isPainting = false;
 	private kittyProtocolEnabled = false;
@@ -480,7 +482,28 @@ export default class Ink {
 		this.onRender();
 	};
 
+	// React runs the passive effects of a sync commit (`render()`, `rerender()`, input) before control returns to Ink. They can block, for example on a child process, so the frame is painted ahead of them.
+	paintBeforePassiveEffects = (): void => {
+		// A sync update that is pending here comes from a layout effect, and the frame from before it must not be written.
+		if (this.hasPendingSyncWork()) {
+			return;
+		}
+
+		try {
+			this.flushDeferredRender();
+		} catch (error) {
+			// React can't recover from an error thrown here, so the flush that follows the commit throws it.
+			this.deferredRenderError = {error};
+		}
+	};
+
 	flushDeferredRender = (): void => {
+		if (this.deferredRenderError) {
+			const {error} = this.deferredRenderError;
+			this.deferredRenderError = undefined;
+			throw error;
+		}
+
 		const kind = this.deferredRender;
 		// A write or `clear()` from a layout effect cleanup arrives in the middle of a commit, and a `rerender()` from a stdout write arrives in the middle of a paint. The paint stays pending until both are done.
 		if (
@@ -624,6 +647,7 @@ export default class Ink {
 		}
 
 		this.rootNode.onImmediateRender = this.onImmediateRender;
+		this.rootNode.onBeforePassiveEffects = this.paintBeforePassiveEffects;
 		this.rootNode.onStaticChange = this.handleStaticChange;
 		this.log = logUpdate.create(options.stdout, {
 			incremental: options.incrementalRendering,
@@ -954,6 +978,13 @@ export default class Ink {
 			concurrentContainer.callbackNode !== undefined &&
 			concurrentContainer.callbackNode !== null
 		);
+	}
+
+	private hasPendingSyncWork(): boolean {
+		const {pendingLanes = 0} = this.container as {pendingLanes?: number};
+		// React's `SyncHydrationLane` and `SyncLane`.
+		// eslint-disable-next-line no-bitwise
+		return (pendingLanes & 0b11) !== 0;
 	}
 
 	private async awaitNextRender(): Promise<void> {
