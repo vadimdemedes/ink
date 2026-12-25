@@ -71,6 +71,8 @@ export type DOMElement = {
 	onComputeLayout?: () => void;
 	onRender?: () => void;
 	onImmediateRender?: () => void;
+	// Returns whether the paint was dealt with. If not, it is called again before the next passive effects.
+	onBeforePassiveEffects?: () => boolean;
 	onStaticChange?: () => void;
 	internal_layoutListeners?: Set<LayoutListener>;
 } & InkNode;
