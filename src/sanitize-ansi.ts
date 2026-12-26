@@ -16,7 +16,7 @@ const normalizeParameter = (parameter: string): string | undefined => {
 	const parts = parameter.split(':');
 	if (parts.length === 1) {
 		// Terminals read a parameter as a number, and an empty one as 0. `@alcalzone/ansi-tokenize` compares strings, so it only knows a reset as `ESC[0m`, while `git` and `grep` write `ESC[m`.
-		return parameter.replace(/^0+(?=\d)/, '') || '0';
+		return parameter === '' ? '0' : parameter.replace(/^0+(?=\d)/, '');
 	}
 
 	if (parts[0] === '4') {
