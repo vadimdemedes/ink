@@ -64,10 +64,13 @@ test('keep the remaining parameters when dropping colon parameters', (t: TestCon
 	);
 });
 
-test('preserve empty SGR parameters', (t: TestContext) => {
-	const input = 'A\u{1B}[mB\u{1B}[;1mC';
-
-	t.assert.strictEqual(sanitizeAnsi(input), input);
+test('write empty and zero SGR parameters as 0', (t: TestContext) => {
+	t.assert.strictEqual(
+		sanitizeAnsi(
+			'A\u{1B}[mB\u{1B}[00mC\u{1B}[;1mD\u{1B}[1;mE\u{9B}mF\u{1B}[38;5;mG',
+		),
+		'A\u{1B}[0mB\u{1B}[0mC\u{1B}[0;1mD\u{1B}[1;0mE\u{1B}[0mF\u{1B}[38;5;0mG',
+	);
 });
 
 test('defer SGR sequences until after combining marks', (t: TestContext) => {
