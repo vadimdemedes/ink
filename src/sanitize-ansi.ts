@@ -13,14 +13,10 @@ const leadingMarksRegex = /^\p{Mark}+/u;
 // @alcalzone/ansi-tokenize only accepts `[0-9;]` SGR parameters and renders anything else as visible cells, so colon sub-parameters are rewritten before layout.
 // 256-color and truecolor forms map losslessly to the semicolon form, underline styles (`4:n`) degrade to plain underline, everything else (underline color `58:...`, malformed color forms) is dropped.
 const normalizeParameter = (parameter: string): string | undefined => {
-	// An empty parameter means 0. `@alcalzone/ansi-tokenize` only knows `ESC[0m` as a reset and reads `ESC[m`, which `git` and `grep` end a color with, as a style of its own.
-	if (/^0*$/.test(parameter)) {
-		return '0';
-	}
-
 	const parts = parameter.split(':');
 	if (parts.length === 1) {
-		return parameter;
+		// Terminals read a parameter as a number, and an empty one as 0. `@alcalzone/ansi-tokenize` compares strings, so it only knows a reset as `ESC[0m`, while `git` and `grep` write `ESC[m`.
+		return parameter.replace(/^0+(?=\d)/, '') || '0';
 	}
 
 	if (parts[0] === '4') {

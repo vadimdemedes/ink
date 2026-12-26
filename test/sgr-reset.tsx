@@ -44,7 +44,15 @@ for (const [name, reset] of [
 test('grep output keeps the color of every match', (t: TestContext) => {
 	const match = '\u{1B}[01;31m\u{1B}[Kfoo\u{1B}[m\u{1B}[K';
 	const output = renderToString(<Text>{`${match} bar ${match} baz`}</Text>);
-	const styledMatch = `\u{1B}[01m${red}foo${foregroundEnd}\u{1B}[22m`;
+	const styledMatch = `\u{1B}[1m${red}foo${foregroundEnd}\u{1B}[22m`;
 
 	t.assert.strictEqual(output, `${styledMatch} bar ${styledMatch} baz`);
+});
+
+test('a bold parameter with a leading zero combines with dim', (t: TestContext) => {
+	const output = renderToString(
+		<Text>{'\u{1B}[2mdim\u{1B}[01mboth\u{1B}[m'}</Text>,
+	);
+
+	t.assert.strictEqual(output, '\u{1B}[2mdim\u{1B}[1mboth\u{1B}[22m');
 });
