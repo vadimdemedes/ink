@@ -2006,6 +2006,23 @@ Returns a promise that settles after pending render output is flushed to stdout.
 
 Wait for it before you start work that blocks, such as `spawnSync()`. React can run an effect before Ink has written the frame of the same update, and then that frame only shows up once the work is done.
 
+It covers `rerender()` and the state updates that React has already committed. It does not wait for a component that is suspended. Right after `setState()`, React has not done that yet. To wait for the frame of a state update, call it from an effect that depends on that state:
+
+```js
+useEffect(() => {
+	if (status !== 'ready') {
+		return;
+	}
+
+	void (async () => {
+		await waitUntilRenderFlush(); // Output for "ready" is flushed
+		runNextCommand();
+	})();
+}, [status, waitUntilRenderFlush]);
+```
+
+To wait for the first frame:
+
 ```js
 import {useEffect} from 'react';
 import {useApp} from 'ink';
@@ -2984,7 +3001,7 @@ await waitUntilExit(); // resolves after `unmount()` is called
 
 Returns a promise that settles after pending render output is flushed to stdout.
 
-Useful when you need to run code only after a frame is written:
+Useful when you need to run code only after a frame is written. To wait for the frame of a state update, see [`useApp()`](#waituntilrenderflush).
 
 ```jsx
 const {rerender, waitUntilRenderFlush} = render(<MyApp step="loading" />);

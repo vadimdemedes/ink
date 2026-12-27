@@ -9,7 +9,6 @@ import signalExit from 'signal-exit';
 import patchConsole from 'patch-console';
 import {LegacyRoot, ConcurrentRoot} from 'react-reconciler/constants.js';
 import {type FiberRoot} from 'react-reconciler';
-import * as scheduler from 'scheduler';
 import Yoga from 'yoga-layout';
 import wrapAnsi from 'wrap-ansi';
 import {getWindowSize} from './utils.js';
@@ -39,7 +38,7 @@ const noop = () => {};
 
 // Captured at load, so a fake clock installed later does not hold back a paint.
 const scheduleMicrotask = queueMicrotask;
-// The same for `waitUntilRenderFlush()`. React's scheduler captures it at load too.
+// The same for `waitUntilRenderFlush()`.
 const scheduleImmediate = setImmediate;
 
 const yieldImmediate = async () =>
@@ -322,6 +321,11 @@ export default class Ink {
 	// mode and bracketed paste state.
 	private pauseInput?: () => void;
 	private resumeInput?: () => void;
+
+	/**
+	Whether this instance is using concurrent rendering mode.
+	*/
+	readonly isConcurrent: boolean;
 
 	resized = () => {
 		const {columns: currentWidth, rows: currentHeight} = getWindowSize(
@@ -638,6 +642,9 @@ export default class Ink {
 		this.isUnmounted = false;
 		this.isUnmounting = false;
 
+		// Store concurrent mode setting
+		this.isConcurrent = options.concurrent ?? false;
+
 		// Store last output to only rerender when needed
 		this.lastOutput = '';
 		this.lastOutputToRender = '';
@@ -923,19 +930,16 @@ export default class Ink {
 		} catch {}
 	}
 
-	private async waitUntilScheduledWorkIsDone(): Promise<void> {
-		// React queues the task for an update in a microtask, so let it do that first.
-		await yieldImmediate();
-
-		// Tasks of the same priority run in order, so this one runs after the updates and transitions that React has queued. It runs too when they commit nothing.
-		await new Promise<void>(resolve => {
-			scheduler.unstable_scheduleCallback(
-				scheduler.unstable_NormalPriority,
-				() => {
-					resolve();
-				},
-			);
-		});
+	private hasPendingConcurrentWork(): boolean {
+		const concurrentContainer = this.container as {
+			pendingLanes?: number;
+			callbackNode?: unknown;
+		};
+		return (
+			(concurrentContainer.pendingLanes ?? 0) !== 0 &&
+			concurrentContainer.callbackNode !== undefined &&
+			concurrentContainer.callbackNode !== null
+		);
 	}
 
 	private renderInteractiveFrame(
@@ -1547,9 +1551,25 @@ export default class Ink {
 			return;
 		}
 
-		// The second round covers the passive effects of the first one and the updates they make.
-		await this.waitUntilScheduledWorkIsDone();
-		await this.waitUntilScheduledWorkIsDone();
+		// Yield to the macrotask queue so that React's scheduler has a chance to
+		// fire passive effects and process any work they enqueued.
+		await yieldImmediate();
+
+		if (this.isUnmounted || this.isUnmounting) {
+			await this.awaitExit();
+			return;
+		}
+
+		// In concurrent mode, React may still be rendering. Check React's own state instead of waiting for the next frame, as an update that doesn't change the output never causes one. React can also drop unfinished work and start it again, and it stays pending until then. A tree that is suspended has nothing scheduled, so it is not waited for.
+		while (
+			this.isConcurrent &&
+			!this.isUnmounted &&
+			!this.isUnmounting &&
+			this.hasPendingConcurrentWork()
+		) {
+			// eslint-disable-next-line no-await-in-loop
+			await yieldImmediate();
+		}
 
 		if (this.isUnmounted || this.isUnmounting) {
 			await this.awaitExit();

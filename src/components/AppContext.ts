@@ -35,6 +35,8 @@ export type Props = {
 
 	Wait for it before you start work that blocks, such as `spawnSync()`. React can run an effect before Ink has written the frame of the same update, and then that frame only shows up once the work is done.
 
+	It covers `rerender()` and the state updates that React has already committed. It does not wait for a component that is suspended. Right after `setState()`, React has not done that yet. To wait for the frame of a state update, call it from an effect that depends on that state.
+
 	@example
 	```jsx
 	import {useEffect} from 'react';
