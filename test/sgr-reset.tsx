@@ -71,3 +71,14 @@ test('a bold parameter with a leading zero combines with dim', (t: TestContext) 
 
 	t.assert.strictEqual(output, '\u{1B}[2mdim\u{1B}[1mboth\u{1B}[22m');
 });
+
+test('bold stays when the text before it was bold and dim', (t: TestContext) => {
+	const output = renderToString(
+		<Text>{'\u{1B}[1;2mA\u{1B}[m\u{1B}[01mB'}</Text>,
+	);
+
+	t.assert.strictEqual(
+		output,
+		'\u{1B}[1m\u{1B}[2mA\u{1B}[22m\u{1B}[1mB\u{1B}[22m',
+	);
+});
