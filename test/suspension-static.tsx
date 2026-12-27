@@ -307,14 +307,14 @@ for (const {name, options, rows, footer, resumed} of [
 		options: {},
 		rows: 2,
 		footer: 'a\nb\nc',
-		resumed: ['two\n', 'a\nb\nc'],
+		resumed: 'two\na\nb\nc',
 	},
 	{
 		name: 'no live output',
 		options: {},
 		rows: undefined,
 		footer: '',
-		resumed: ['two\n', '\n'],
+		resumed: 'two\n\n',
 	},
 ]) {
 	test(`<Static> item added while suspended is written once when the first frame after resume is ${name}`, async (t: TestContext) => {
@@ -330,7 +330,8 @@ for (const {name, options, rows, footer, resumed} of [
 		await update({items: two, footer});
 		await suspension.resume();
 
-		t.assert.deepStrictEqual(textWritesSince(suspendedAt), resumed);
+		// The Windows console path writes the item and the frame in one write.
+		t.assert.strictEqual(textWritesSince(suspendedAt).join(''), resumed);
 	});
 }
 
