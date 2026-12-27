@@ -33,6 +33,8 @@ export type Props = {
 	/**
 	Returns a promise that settles after pending render output is flushed to stdout.
 
+	Wait for it before you start work that blocks, such as `spawnSync()`. React can run an effect before Ink has written the frame of the same update, and then that frame only shows up once the work is done.
+
 	@example
 	```jsx
 	import {useEffect} from 'react';
