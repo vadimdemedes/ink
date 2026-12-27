@@ -38,10 +38,12 @@ const noop = () => {};
 
 // Captured at load, so a fake clock installed later does not hold back a paint.
 const scheduleMicrotask = queueMicrotask;
+// The same for `waitUntilRenderFlush()`.
+const scheduleImmediate = setImmediate;
 
 const yieldImmediate = async () =>
 	new Promise<void>(resolve => {
-		setImmediate(resolve);
+		scheduleImmediate(resolve);
 	});
 
 // Windows consoles scroll the buffer when the bottom-right cell is written,
@@ -307,7 +309,6 @@ export default class Ink {
 	private kittyFlags: KittyFlagName[] | undefined;
 	private pendingKittyFlags: KittyFlagName[] | undefined;
 	private finishKittyDetection?: (isSupported: boolean) => void;
-	private nextRenderCommit?: PromiseWithResolvers<void>;
 	// Set while suspendTerminal() has handed the terminal to a child process.
 	private isSuspended = false;
 	// <Static> output collected at commit time and written with the next paint. While suspended, that paint is the redraw on resume.
@@ -498,25 +499,10 @@ export default class Ink {
 	onRender: () => void = () => {
 		this.hasPendingThrottledRender = false;
 
-		if (this.isUnmounted) {
-			return;
-		}
-
 		// While suspended, the terminal belongs to a child process. Discard queued
 		// renders; resume() forces a full redraw once Ink reclaims the terminal.
-		// Resolve any awaited render commit so callers don't hang during suspension.
-		if (this.isSuspended) {
-			if (this.nextRenderCommit) {
-				this.nextRenderCommit.resolve();
-				this.nextRenderCommit = undefined;
-			}
-
+		if (this.isUnmounted || this.isSuspended) {
 			return;
-		}
-
-		if (this.nextRenderCommit) {
-			this.nextRenderCommit.resolve();
-			this.nextRenderCommit = undefined;
 		}
 
 		// After clear(), the recorded frame is no longer on screen, so forget it and draw the next frame even when unchanged. Keep it while unmounting, so clear() followed by unmount() leaves the terminal clean.
@@ -954,12 +940,6 @@ export default class Ink {
 			concurrentContainer.callbackNode !== undefined &&
 			concurrentContainer.callbackNode !== null
 		);
-	}
-
-	private async awaitNextRender(): Promise<void> {
-		this.nextRenderCommit ??= Promise.withResolvers<void>();
-
-		return this.nextRenderCommit.promise;
 	}
 
 	private renderInteractiveFrame(
@@ -1580,16 +1560,20 @@ export default class Ink {
 			return;
 		}
 
-		// In concurrent mode, React's scheduler may still be mid-render after
-		// the yield. Wait for the next render commit instead of polling.
-		if (this.isConcurrent && this.hasPendingConcurrentWork()) {
-			await Promise.race([this.awaitNextRender(), this.awaitExit()]);
+		// In concurrent mode, React may still be rendering. Check React's own state instead of waiting for the next frame, as an update that doesn't change the output never causes one. React can also drop unfinished work and start it again, and it stays pending until then. A tree that is suspended has nothing scheduled, so it is not waited for.
+		while (
+			this.isConcurrent &&
+			!this.isUnmounted &&
+			!this.isUnmounting &&
+			this.hasPendingConcurrentWork()
+		) {
+			// eslint-disable-next-line no-await-in-loop
+			await yieldImmediate();
+		}
 
-			if (this.isUnmounted || this.isUnmounting) {
-				this.nextRenderCommit = undefined;
-				await this.awaitExit();
-				return;
-			}
+		if (this.isUnmounted || this.isUnmounting) {
+			await this.awaitExit();
+			return;
 		}
 
 		reconciler.flushSyncWork();

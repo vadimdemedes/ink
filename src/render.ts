@@ -170,7 +170,7 @@ export type Instance = {
 	/**
 	Returns a promise that settles after pending render output is flushed to stdout.
 
-	This can be used after `rerender()` when you need to run code only after the frame is written.
+	This can be used after `rerender()` when you need to run code only after the frame is written. To wait for the frame of a state update, call `waitUntilRenderFlush()` from `useApp()` in an effect that depends on that state.
 
 	@example
 	```jsx

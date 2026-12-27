@@ -15,6 +15,9 @@ import React, {
 	PureComponent,
 	useEffect,
 	useState,
+	Suspense,
+	startTransition,
+	use,
 } from 'react';
 import ansiEscapes from 'ansi-escapes';
 import stripAnsi from 'strip-ansi';
@@ -2916,6 +2919,340 @@ test('useApp waitUntilRenderFlush waits for state update queued in same effect t
 
 	t.assert.ok(didWorldWriteCallbackFire);
 	t.assert.strictEqual(didWaitUntilRenderFlushResolveBeforeWorldWrite, false);
+});
+
+const renderFlushExample = async (t: TestContext, isConcurrent: boolean) => {
+	const writtenChunks: string[] = [];
+	// Not the timer of a fake clock that is installed later.
+	const scheduleWrite = setTimeout;
+	const stdout = new Writable({
+		write(
+			chunk: string | Uint8Array,
+			_encoding: BufferEncoding,
+			callback: (error?: Error) => void,
+		) {
+			scheduleWrite(() => {
+				writtenChunks.push(toRenderedChunk(chunk));
+				callback();
+			}, 10);
+		},
+	}) as unknown as NodeJS.WriteStream;
+	stdout.columns = 100;
+	stdout.isTTY = true;
+
+	const pending = Promise.withResolvers<string>();
+	let updateHidden!: () => void;
+	let updateStatus!: (status: string) => void;
+	let outputAfterReadyFlush: string | undefined;
+
+	const output = () => stripAnsi(writtenChunks.join(''));
+
+	function Hidden() {
+		const [count, setCount] = useState(0);
+		updateHidden = () => {
+			setCount(count + 1);
+		};
+
+		return null;
+	}
+
+	function SlowRow() {
+		// Slow enough that React splits a transition over several tasks.
+		const start = performance.now();
+		while (performance.now() - start < 5) {
+			// Block.
+		}
+
+		return null;
+	}
+
+	function Status() {
+		const [status, setStatus] = useState('idle');
+		const {waitUntilRenderFlush} = useApp();
+		updateStatus = setStatus;
+
+		useEffect(() => {
+			if (status !== 'ready') {
+				return;
+			}
+
+			void (async () => {
+				await waitUntilRenderFlush();
+				outputAfterReadyFlush = output();
+			})();
+		}, [status, waitUntilRenderFlush]);
+
+		return (
+			<>
+				<Text>{status === 'suspended' ? use(pending.promise) : status}</Text>
+				{status === 'ready' &&
+					Array.from({length: 6}, (_, index) => <SlowRow key={index} />)}
+			</>
+		);
+	}
+
+	function Step({
+		step,
+		isSuspended,
+	}: {
+		readonly step: string;
+		readonly isSuspended: boolean;
+	}) {
+		return <Text>{isSuspended ? use(pending.promise) : step}</Text>;
+	}
+
+	function Example({
+		step,
+		rowCount = 0,
+		isSuspended = false,
+	}: {
+		readonly step: string;
+		readonly rowCount?: number;
+		readonly isSuspended?: boolean;
+	}) {
+		return (
+			<Suspense fallback={<Text>Loading</Text>}>
+				<Step step={step} isSuspended={isSuspended} />
+				<Status />
+				<Hidden />
+				{Array.from({length: rowCount}, (_, index) => (
+					<SlowRow key={index} />
+				))}
+			</Suspense>
+		);
+	}
+
+	const instance = render(<Example step="first" />, {
+		stdout,
+		interactive: true,
+		concurrent: isConcurrent,
+	});
+	t.after(() => {
+		instance.unmount();
+	});
+	await instance.waitUntilRenderFlush();
+
+	// Let React go idle, so the update below is not picked up by a task that is already running.
+	await delay(5);
+
+	return {
+		Example,
+		rerender: instance.rerender,
+		unmount: instance.unmount,
+		flush: instance.waitUntilRenderFlush,
+		updateStatus,
+		updateHidden,
+		resolveData: pending.resolve,
+		output,
+		outputAfterReadyFlush: () => outputAfterReadyFlush,
+	};
+};
+
+const nextImmediate = async () =>
+	new Promise<void>(resolve => {
+		setImmediate(resolve);
+	});
+
+for (const isConcurrent of [false, true]) {
+	const mode = isConcurrent ? 'concurrent' : 'legacy';
+
+	test(`waitUntilRenderFlush waits for a transition that other updates interrupt - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, updateHidden, flush, output} =
+			await renderFlushExample(t, isConcurrent);
+
+		startTransition(() => {
+			rerender(<Example step="second" rowCount={10} />);
+		});
+		const flushed = flush();
+
+		// React drops the unfinished transition for each of these and starts it again.
+		for (let index = 0; index < 2; index++) {
+			// eslint-disable-next-line no-await-in-loop
+			await nextImmediate();
+			updateHidden();
+		}
+
+		await flushed;
+		t.assert.ok(output().includes('second'));
+	});
+
+	test(`waitUntilRenderFlush waits for the last of several rerenders - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, flush, output} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+
+		startTransition(() => {
+			rerender(<Example step="second" rowCount={10} />);
+		});
+		rerender(<Example step="third" />);
+		await flush();
+		t.assert.ok(output().includes('third'));
+	});
+
+	test(`waitUntilRenderFlush resolves when a rerender does not change the output - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, flush, output} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+		const outputBefore = output();
+
+		rerender(<Example step="first" />);
+		await flush();
+		t.assert.strictEqual(output(), outputBefore);
+	});
+
+	test(`waitUntilRenderFlush resolves when a state update does not change the output - ${mode}`, async (t: TestContext) => {
+		const {updateHidden, flush, output} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+		const outputBefore = output();
+
+		updateHidden();
+		await flush();
+		t.assert.strictEqual(output(), outputBefore);
+	});
+
+	test(`waitUntilRenderFlush resolves when a transition suspends - ${mode}`, async (t: TestContext) => {
+		const {updateStatus, flush, output} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+		const outputBefore = output();
+
+		startTransition(() => {
+			updateStatus('suspended');
+		});
+		await flush();
+		t.assert.strictEqual(output(), outputBefore);
+	});
+
+	test(`waitUntilRenderFlush resolves after a rerender has suspended - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, flush, output} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+
+		startTransition(() => {
+			rerender(<Example isSuspended step="second" />);
+		});
+		// React has tried the rerender by now, and waits for its data.
+		await delay(20);
+		await flush();
+		t.assert.ok(!output().includes('second'));
+	});
+
+	test(`waitUntilRenderFlush in an effect waits for the frame of its state update - ${mode}`, async (t: TestContext) => {
+		const {updateStatus, updateHidden, outputAfterReadyFlush} =
+			await renderFlushExample(t, isConcurrent);
+
+		startTransition(() => {
+			updateStatus('ready');
+		});
+
+		for (let index = 0; index < 2; index++) {
+			// eslint-disable-next-line no-await-in-loop
+			await nextImmediate();
+			updateHidden();
+		}
+
+		while (outputAfterReadyFlush() === undefined) {
+			// eslint-disable-next-line no-await-in-loop
+			await delay(5);
+		}
+
+		t.assert.ok(outputAfterReadyFlush()!.includes('ready'));
+	});
+
+	// eslint-disable-next-line node-test/require-assertion -- Passes when the promise resolves.
+	test(`waitUntilRenderFlush resolves when the app unmounts during a transition - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, flush, unmount} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+
+		startTransition(() => {
+			rerender(<Example step="second" rowCount={10} />);
+		});
+		const flushed = flush();
+		await nextImmediate();
+		unmount();
+		await flushed;
+	});
+
+	test(`waitUntilRenderFlush resolves while a fake clock is installed - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, flush, output} = await renderFlushExample(
+			t,
+			isConcurrent,
+		);
+		const clock = FakeTimers.install({
+			toFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'Date'],
+			// The throttle can still have a timer from the first render.
+			shouldClearNativeTimers: true,
+		});
+		t.after(() => {
+			clock.uninstall();
+		});
+
+		rerender(<Example step="second" />);
+		await flush();
+		t.assert.ok(output().includes('second'));
+	});
+}
+
+test('waitUntilRenderFlush resolves after a state update while a rerender is suspended', async (t: TestContext) => {
+	const {Example, rerender, updateStatus, flush, output} =
+		await renderFlushExample(t, true);
+
+	startTransition(() => {
+		rerender(<Example isSuspended step="second" />);
+	});
+	await delay(20);
+	// React also tries the suspended rerender again for this.
+	updateStatus('updated');
+	await flush();
+
+	t.assert.ok(output().includes('updated'));
+});
+
+test('waitUntilRenderFlush waits for suspended data that has arrived', async (t: TestContext) => {
+	const {Example, rerender, resolveData, flush, output} =
+		await renderFlushExample(t, true);
+
+	rerender(<Example isSuspended step="second" />);
+	// React holds back a fallback for up to 300 ms.
+	await delay(400);
+	t.assert.ok(output().includes('Loading'));
+
+	resolveData('data');
+	await nextImmediate();
+	await flush();
+	t.assert.ok(output().includes('data'));
+});
+
+test('waitUntilRenderFlush does not make a transition urgent', async (t: TestContext) => {
+	const {Example, rerender, flush, output} = await renderFlushExample(t, true);
+
+	rerender(<Example step="second" rowCount={6} />);
+	const flushed = flush();
+	await nextImmediate();
+	startTransition(() => {
+		rerender(<Example isSuspended step="third" rowCount={6} />);
+	});
+	await flushed;
+	t.assert.ok(output().includes('second'));
+	t.assert.ok(!output().includes('Loading'));
+});
+
+test('waitUntilRenderFlush waits for a state update in a transition', async (t: TestContext) => {
+	const {updateStatus, flush, output} = await renderFlushExample(t, true);
+
+	startTransition(() => {
+		updateStatus('ready');
+	});
+	await flush();
+	t.assert.ok(output().includes('ready'));
 });
 
 // eslint-disable-next-line node-test/require-assertion -- Passes when the promise resolves.
