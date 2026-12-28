@@ -39,6 +39,16 @@ for (const [name, reset] of [
 			`${red}a${foregroundEnd} |\n${red}b${foregroundEnd}c`,
 		);
 	});
+
+	test(`${name} keeps a hyperlink open`, (t: TestContext) => {
+		const link = '\u{1B}]8;;https://example.com\u{1B}\\';
+		const linkEnd = '\u{1B}]8;;\u{1B}\\';
+		const output = renderToString(
+			<Text>{`${link}${red}A${reset}B${linkEnd}`}</Text>,
+		);
+
+		t.assert.strictEqual(output, `${link}${red}A${foregroundEnd}B${linkEnd}`);
+	});
 }
 
 test('text after a reset goes back to the style of its parent', (t: TestContext) => {
