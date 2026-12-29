@@ -2,9 +2,9 @@ import {createContext} from 'react';
 
 export type Props = {
 	readonly activeId?: string;
-	readonly add: (id: string, options: {autoFocus: boolean}) => void;
+	readonly add: (id: string) => void;
 	readonly remove: (id: string) => void;
-	readonly activate: (id: string) => void;
+	readonly activate: (id: string, options: {autoFocus: boolean}) => void;
 	readonly deactivate: (id: string) => void;
 	readonly enableFocus: () => void;
 	readonly disableFocus: () => void;

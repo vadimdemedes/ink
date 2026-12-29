@@ -672,16 +672,9 @@ function App({
 		}
 	}, []);
 
-	const addFocusable = useCallback(
-		(id: string, {autoFocus}: {autoFocus: boolean}): void => {
-			focusablesRef.current = [...focusablesRef.current, {id, isActive: true}];
-
-			if (autoFocus && isFocusEnabledRef.current) {
-				setActiveFocusId(currentActiveFocusId => currentActiveFocusId ?? id);
-			}
-		},
-		[],
-	);
+	const addFocusable = useCallback((id: string): void => {
+		focusablesRef.current = [...focusablesRef.current, {id, isActive: true}];
+	}, []);
 
 	const removeFocusable = useCallback((id: string): void => {
 		setActiveFocusId(currentActiveFocusId =>
@@ -693,11 +686,18 @@ function App({
 		);
 	}, []);
 
-	const activateFocusable = useCallback((id: string): void => {
-		focusablesRef.current = focusablesRef.current.map(focusable =>
-			focusable.id === id ? {id, isActive: true} : focusable,
-		);
-	}, []);
+	const activateFocusable = useCallback(
+		(id: string, {autoFocus}: {autoFocus: boolean}): void => {
+			focusablesRef.current = focusablesRef.current.map(focusable =>
+				focusable.id === id ? {id, isActive: true} : focusable,
+			);
+
+			if (autoFocus && isFocusEnabledRef.current) {
+				setActiveFocusId(currentActiveFocusId => currentActiveFocusId ?? id);
+			}
+		},
+		[],
+	);
 
 	const deactivateFocusable = useCallback((id: string): void => {
 		setActiveFocusId(currentActiveFocusId =>
