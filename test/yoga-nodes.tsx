@@ -101,6 +101,41 @@ for (const isConcurrent of [false, true]) {
 	});
 }
 
+test('moving and removing children does not leak Yoga nodes', (t: TestContext) => {
+	const list = (keys: string[]) => (
+		<Box flexDirection="column">
+			{keys.map(key => (
+				<Box key={key}>
+					<Text>{key}</Text>
+				</Box>
+			))}
+		</Box>
+	);
+	const yogaNodesBefore = countYogaNodes();
+	const {rerender, unmount} = render(list(['a', 'b', 'c']), {
+		stdout: createStdout(),
+		debug: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+
+	// The root, the list, and a box and a text for each row.
+	t.assert.strictEqual(countYogaNodes() - yogaNodesBefore, 8);
+
+	rerender(list(['b', 'a', 'c']));
+	t.assert.strictEqual(countYogaNodes() - yogaNodesBefore, 8);
+
+	rerender(list(['c', 'b', 'a']));
+	t.assert.strictEqual(countYogaNodes() - yogaNodesBefore, 8);
+
+	rerender(list(['c']));
+	t.assert.strictEqual(countYogaNodes() - yogaNodesBefore, 4);
+
+	rerender(list(['a', 'c']));
+	t.assert.strictEqual(countYogaNodes() - yogaNodesBefore, 6);
+});
+
 test('style value that Yoga rejects is caught by an error boundary mounted in the same commit', (t: TestContext) => {
 	const stdout = createStdout();
 	const {unmount} = render(

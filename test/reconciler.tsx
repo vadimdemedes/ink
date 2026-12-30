@@ -456,6 +456,52 @@ test('reorder children', (t: TestContext) => {
 	);
 });
 
+test('move a child in front of a child that stays in place', (t: TestContext) => {
+	const stdout = createStdout();
+	const list = (keys: string[]) => (
+		<Box flexDirection="column">
+			{keys.map(key => (
+				<Text key={key}>{key}</Text>
+			))}
+		</Box>
+	);
+	const {rerender, unmount} = render(list(['a', 'b', 'c']), {
+		stdout,
+		debug: true,
+	});
+	t.after(() => {
+		unmount();
+	});
+
+	// React inserts `b` before `a` while `b` is still attached. Swapping two children only appends one of them.
+	rerender(list(['b', 'a', 'c']));
+	t.assert.strictEqual(stdout.get(), 'b\na\nc');
+
+	rerender(list(['c', 'b', 'a']));
+	t.assert.strictEqual(stdout.get(), 'c\nb\na');
+});
+
+test('shrink a text when its last child is removed', (t: TestContext) => {
+	const stdout = createStdout();
+	const row = (hasSuffix: boolean) => (
+		<Box>
+			<Text>
+				ab
+				{hasSuffix && <Text>cd</Text>}
+			</Text>
+			<Text>|</Text>
+		</Box>
+	);
+	const {rerender, unmount} = render(row(true), {stdout, debug: true});
+	t.after(() => {
+		unmount();
+	});
+	t.assert.strictEqual(stdout.get(), 'abcd|');
+
+	rerender(row(false));
+	t.assert.strictEqual(stdout.get(), 'ab|');
+});
+
 test('replace child node with text', (t: TestContext) => {
 	const stdout = createStdout();
 
