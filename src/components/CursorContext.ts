@@ -3,11 +3,14 @@ import {type CursorPosition, type CursorShape} from '../log-update.js';
 
 export type Props = {
 	/**
-	Set the cursor position relative to the Ink output.
+	Set the cursor position relative to the Ink output and make `owner` its only owner.
 
-	Pass `undefined` to hide the cursor.
+	Pass `undefined` to release the position, which hides the cursor if `owner` still owns it and does nothing otherwise.
 	*/
-	readonly setCursorPosition: (position: CursorPosition | undefined) => void;
+	readonly setCursorPosition: (
+		position: CursorPosition | undefined,
+		owner: unknown,
+	) => void;
 
 	/**
 	Set the cursor shape (DECSCUSR) and make `owner` its only owner.

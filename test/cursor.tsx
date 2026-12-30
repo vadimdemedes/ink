@@ -1276,6 +1276,11 @@ function ShapeBox({shape}: {readonly shape?: CursorShape}) {
 	return <Text>box</Text>;
 }
 
+function PositionBox({x}: {readonly x: number | undefined}) {
+	useCursor({position: x === undefined ? undefined : {x, y: 0}});
+	return <Text>box</Text>;
+}
+
 function PositionOnly() {
 	useCursor({position: {x: 0, y: 0}});
 	return <Text>position</Text>;
@@ -1374,6 +1379,124 @@ for (const isConcurrent of [false, true]) {
 				.join('');
 			t.assert.ok(!unmountOutput.includes('position'));
 			t.assert.ok(!unmountOutput.includes(' q'));
+		});
+
+		test(`useCursor (${mode}): hands the cursor position to a sibling in one render`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function Siblings({focused}: {readonly focused: 'first' | 'second'}) {
+				return (
+					<Box flexDirection="column">
+						<PositionBox x={focused === 'first' ? 1 : undefined} />
+						<PositionBox x={focused === 'second' ? 2 : undefined} />
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<Siblings focused="second" />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+
+			for (const [focused, column] of [
+				['first', 1],
+				['second', 2],
+			] as const) {
+				const writesBefore = stdout.getWrites().length;
+
+				// The second box's cleanup runs after the first box sets its position in the same commit.
+				rerender(<Siblings focused={focused} />);
+				// eslint-disable-next-line no-await-in-loop
+				await waitUntilRenderFlush();
+
+				const output = stdout.getWrites().slice(writesBefore).join('');
+				t.assert.ok(output.includes(ansiEscapes.cursorTo(column)));
+				t.assert.ok(
+					output.lastIndexOf(showCursorEscape) >
+						output.lastIndexOf(hideCursorEscape),
+				);
+			}
+		});
+
+		test(`useCursor (${mode}): a useCursor without a position does not hide the cursor of another component`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function App({hasShape}: {readonly hasShape: boolean}) {
+				return (
+					<Box flexDirection="column">
+						<PositionBox x={1} />
+						{hasShape ? <ShapeBox shape="bar" /> : null}
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<App hasShape={false} />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+
+			for (const hasShape of [false, true, false]) {
+				rerender(<App hasShape={hasShape} />);
+				// eslint-disable-next-line no-await-in-loop
+				await waitUntilRenderFlush();
+				const output = stdout.getWrites().join('');
+				t.assert.ok(
+					output.lastIndexOf(showCursorEscape) >
+						output.lastIndexOf(hideCursorEscape),
+				);
+			}
+		});
+
+		test(`useCursor (${mode}): hides the cursor when the component that set the position unmounts`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function App({showSecond}: {readonly showSecond: boolean}) {
+				return (
+					<Box flexDirection="column">
+						<PositionBox x={undefined} />
+						{showSecond ? <PositionBox x={2} /> : null}
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<App showSecond />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+			const writesBefore = stdout.getWrites().length;
+
+			rerender(<App showSecond={false} />);
+			await waitUntilRenderFlush();
+
+			const output = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.ok(output.includes(hideCursorEscape));
+			t.assert.ok(!output.includes(showCursorEscape));
 		});
 	}
 }

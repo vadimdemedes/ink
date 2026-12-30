@@ -2581,9 +2581,7 @@ const TextInput = () => {
 };
 ```
 
-Pass the cursor state on every render. When the component unmounts, the cursor is hidden and, if it set the cursor shape, the terminal's own shape is restored.
-
-Keep one `useCursor()` call mounted and update its options when focus changes, instead of moving the hook between components. Moving it between sibling components can hide the cursor.
+Pass the cursor state on every render. When the component that set the position unmounts, the cursor is hidden. When the component that set the shape unmounts, the terminal's own shape is restored.
 
 See a full example at [examples/cursor-ime](examples/cursor-ime/cursor-ime.tsx).
 
@@ -2595,7 +2593,7 @@ Type: `object`
 
 Type: `object | undefined`
 
-Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to hide the cursor, unless a position was set with [`setCursorPosition()`](#setcursorpositionposition).
+Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to hide the cursor, unless a position was set with [`setCursorPosition()`](#setcursorpositionposition). If several components set a position, the last one to set it wins, and the cursor is hidden when that component unmounts or stops setting one.
 
 Use [`string-width`](https://github.com/sindresorhus/string-width) to calculate `x` for strings containing wide characters (CJK, emoji).
 

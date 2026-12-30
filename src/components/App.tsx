@@ -52,7 +52,10 @@ type Props = {
 		pauseInput: () => void,
 		resumeInput: () => void,
 	) => void;
-	readonly setCursorPosition: (position: CursorPosition | undefined) => void;
+	readonly setCursorPosition: (
+		position: CursorPosition | undefined,
+		owner: unknown,
+	) => void;
 	readonly setCursorShape: (
 		shape: CursorShape | undefined,
 		owner: unknown,
