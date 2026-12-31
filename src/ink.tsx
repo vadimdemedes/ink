@@ -12,6 +12,7 @@ import {type FiberRoot} from 'react-reconciler';
 import Yoga from 'yoga-layout';
 import wrapAnsi from 'wrap-ansi';
 import {getWindowSize} from './utils.js';
+import type {WindowSize} from './hooks/use-window-size.js';
 import reconciler, {connectToDevTools} from './reconciler.js';
 import render, {renderStaticOutput} from './renderer.js';
 import * as dom from './dom.js';
@@ -326,11 +327,11 @@ export default class Ink {
 	Whether this instance is using concurrent rendering mode.
 	*/
 	readonly isConcurrent: boolean;
+	readonly windowSizeListeners?: Set<(size: WindowSize) => void>;
 
 	resized = () => {
-		const {columns: currentWidth, rows: currentHeight} = getWindowSize(
-			this.options.stdout,
-		);
+		const size = getWindowSize(this.options.stdout);
+		const {columns: currentWidth, rows: currentHeight} = size;
 
 		// We clear the screen when decreasing terminal width to prevent duplicate overlapping re-renders. Decreasing the height with a cursor shown also drops the frame rows below the cursor, so erase what is left and render the frame again.
 		if (
@@ -346,7 +347,21 @@ export default class Ink {
 
 		this.calculateLayout();
 		dom.emitLayoutListeners(this.rootNode);
-		this.onRender();
+
+		const {windowSizeListeners} = this;
+		if (windowSizeListeners && windowSizeListeners.size > 0) {
+			// Commit all useWindowSize updates together before painting the resized tree.
+			reconciler.flushSyncFromReconciler(() => {
+				for (const listener of windowSizeListeners) {
+					listener(size);
+				}
+			});
+			// Paint before recording the new height so a previously clipped frame can be restored.
+			this.requestRender('immediate');
+			this.flushDeferredRender();
+		} else {
+			this.onRender();
+		}
 
 		this.lastTerminalWidth = currentWidth;
 		this.lastTerminalHeight = currentHeight;
@@ -693,6 +708,10 @@ export default class Ink {
 		}
 
 		if (this.interactive) {
+			if (this.usesDeferredPaint()) {
+				this.windowSizeListeners = new Set();
+			}
+
 			options.stdout.on('resize', this.resized);
 
 			this.unsubscribeResize = () => {

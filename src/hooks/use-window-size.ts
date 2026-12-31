@@ -1,5 +1,6 @@
-import {useState, useEffect} from 'react';
+import {useState, useLayoutEffect} from 'react';
 import {getWindowSize} from '../utils.js';
+import instances from '../instances.js';
 import useStdout from './use-stdout.js';
 
 /**
@@ -24,7 +25,22 @@ const useWindowSize = (): WindowSize => {
 	const {stdout} = useStdout();
 	const [size, setSize] = useState<WindowSize>(() => getWindowSize(stdout));
 
-	useEffect(() => {
+	// A resize can arrive after the first paint but before passive effects run.
+	useLayoutEffect(() => {
+		const listeners = instances.get(stdout)?.windowSizeListeners;
+		if (listeners) {
+			listeners.add(setSize);
+			const current = getWindowSize(stdout);
+			setSize(previous =>
+				previous.columns === current.columns && previous.rows === current.rows
+					? previous
+					: current,
+			);
+			return () => {
+				listeners.delete(setSize);
+			};
+		}
+
 		const onResize = () => {
 			setSize(getWindowSize(stdout));
 		};

@@ -92,6 +92,69 @@ test('useWindowSize returns current terminal dimensions and updates on resize', 
 	t.assert.ok(stripAnsi(getWriteContents(stdout).at(-1)!).includes('60x20'));
 });
 
+for (const isConcurrent of [false, true]) {
+	for (const isIncremental of [false, true]) {
+		test(`useWindowSize paints only the new layout on width decrease (concurrent: ${String(isConcurrent)}, incremental: ${String(isIncremental)})`, async (t: TestContext) => {
+			const stdout = createStdout(40);
+			stdout.rows = 6;
+
+			function Example() {
+				const {columns} = useWindowSize();
+				return <Text>{columns >= 40 ? 'wide' : 'narrow'}</Text>;
+			}
+
+			const {unmount, waitUntilRenderFlush} = render(<Example />, {
+				stdout,
+				interactive: true,
+				alternateScreen: true,
+				concurrent: isConcurrent,
+				incrementalRendering: isIncremental,
+			});
+			t.after(unmount);
+			await waitUntilRenderFlush();
+			t.assert.ok(stripAnsi(stdout.getWrites().join('')).includes('wide'));
+
+			const before = stdout.getWrites().length;
+			stdout.columns = 30;
+			stdout.emit('resize');
+			await waitUntilRenderFlush();
+
+			t.assert.strictEqual(
+				stripAnsi(writesAfter(stdout, before).join('')),
+				'narrow\n',
+			);
+		});
+	}
+}
+
+test('useWindowSize restores a clipped frame when the alternate screen grows', async (t: TestContext) => {
+	const stdout = createStdout(40);
+	stdout.rows = 2;
+
+	function Example() {
+		const {columns} = useWindowSize();
+		return <Text>{`${columns} columns\nsecond\nthird`}</Text>;
+	}
+
+	const {unmount, waitUntilRenderFlush} = render(<Example />, {
+		stdout,
+		interactive: true,
+		alternateScreen: true,
+	});
+	t.after(unmount);
+	await waitUntilRenderFlush();
+
+	const before = stdout.getWrites().length;
+	stdout.rows = 3;
+	stdout.emit('resize');
+	await waitUntilRenderFlush();
+
+	t.assert.strictEqual(
+		stripAnsi(writesAfter(stdout, before).join('')),
+		'40 columns\nsecond\nthird',
+	);
+});
+
 test('useWindowSize removes resize listener on unmount', async (t: TestContext) => {
 	const stdout = createStdout(100);
 	(stdout as any).rows = 24;
