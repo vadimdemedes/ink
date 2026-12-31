@@ -1830,6 +1830,13 @@ Default: `false`
 
 Backspace key was pressed.
 
+###### key.insert
+
+Type: `boolean`\
+Default: `false`
+
+Insert key was pressed.
+
 ###### key.delete
 
 Type: `boolean`\
