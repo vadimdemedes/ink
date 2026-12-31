@@ -5,6 +5,17 @@ const textDecoder = new TextDecoder();
 
 const metaKeyCodeRe = /^(?:\x1b)([^\p{C}\[])$/u;
 
+// xterm modifyOtherKeys: CSI 27 ; modifier ; character code ~
+const modifyOtherKeysRe = /^\x1b\[27;([1-9]|1[0-6]);(\d+)~$/;
+const xtermKeyNames: Record<number, string> = {
+	8: 'backspace',
+	9: 'tab',
+	13: 'return',
+	27: 'escape',
+	32: 'space',
+	127: 'backspace',
+};
+
 const fnKeyRe =
 	/^(?:\x1b+)(O|N|\[|\[\[)(?:(\d+)(?:;(\d+))?([~^$])|(?:1;)?(\d+)?([a-zA-Z]))/;
 
@@ -436,6 +447,12 @@ const parseKittySpecialKey = (s: string): ParsedKey | null => {
 	};
 };
 
+function applyXtermModifiers(key: ParsedKey, modifier: number) {
+	key.ctrl = !!(modifier & 4);
+	key.meta = key.meta || !!(modifier & 10);
+	key.shift = !!(modifier & 1);
+}
+
 const parseKeypress = (s: Uint8Array | string = ''): ParsedKey => {
 	let parts;
 
@@ -541,6 +558,17 @@ const parseKeypress = (s: Uint8Array | string = ''): ParsedKey => {
 		key.name = parts[1]!.toLowerCase();
 		key.meta = true;
 		key.shift = /^[A-Z]$/.test(parts[1]!);
+	} else if ((parts = modifyOtherKeysRe.exec(s))) {
+		const codepoint = Number(parts[2]);
+		if (!isValidCodepoint(codepoint)) return key;
+
+		const text = String.fromCodePoint(codepoint);
+		const name = xtermKeyNames[codepoint];
+		if (!name && /\p{Cc}/u.test(text)) return key;
+
+		key.name = name ?? text.toLowerCase();
+		key.text = text;
+		applyXtermModifiers(key, Number(parts[1]) - 1);
 	} else if ((parts = fnKeyRe.exec(s))) {
 		const segs = [...s];
 
@@ -557,10 +585,7 @@ const parseKeypress = (s: Uint8Array | string = ''): ParsedKey => {
 
 		const modifier = ((parts[3] || parts[5] || 1) as number) - 1;
 
-		// Parse the key modifier
-		key.ctrl = !!(modifier & 4);
-		key.meta = key.meta || !!(modifier & 10);
-		key.shift = !!(modifier & 1);
+		applyXtermModifiers(key, modifier);
 		key.code = code;
 
 		key.name = keyName[code] ?? '';

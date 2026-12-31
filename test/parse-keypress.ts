@@ -459,6 +459,35 @@ test('legacy function, editing, and rxvt modifier key sequences', (t: TestContex
 	}
 });
 
+test('xterm modifyOtherKeys keeps the character separate from its modifiers', (t: TestContext) => {
+	for (const [codepoint, name] of [
+		[8, 'backspace'],
+		[9, 'tab'],
+		[13, 'return'],
+		[27, 'escape'],
+		[32, 'space'],
+		[127, 'backspace'],
+		[233, 'é'],
+	] as const) {
+		const sequence = `\u{1B}[27;8;${codepoint}~`;
+		t.assert.partialDeepStrictEqual(parseKeypress(sequence), {
+			name,
+			sequence,
+			shift: true,
+			meta: true,
+			ctrl: true,
+		});
+	}
+});
+
+test('xterm modifyOtherKeys ignores unknown control codes and invalid codepoints', (t: TestContext) => {
+	for (const codepoint of [1, 159, 0xd8_00, 0x11_00_00]) {
+		const key = parseKeypress(`\u{1B}[27;5;${codepoint}~`);
+		t.assert.strictEqual(key.name, '');
+		t.assert.strictEqual(key.text, undefined);
+	}
+});
+
 test('legacy xterm modifier parameters set Meta and Ctrl', (t: TestContext) => {
 	t.assert.partialDeepStrictEqual(parseKeypress('\u{1B}O1;9A'), {
 		name: 'up',
