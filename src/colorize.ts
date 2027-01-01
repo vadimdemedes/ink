@@ -8,7 +8,8 @@ type ColorType = 'foreground' | 'background';
 
 const rgbRegex =
 	/^rgb\(\s*(?<red>\d+)\s*,\s*(?<green>\d+)\s*,\s*(?<blue>\d+)\s*\)$/;
-const ansiRegex = /^ansi256\(\s?(?<value>\d+)\s?\)$/;
+const ansiRegex = /^ansi256\(\s*(?<value>\d+)\s*\)$/;
+const hexRegex = /^#(?:[\da-f]{3}|[\da-f]{6})$/i;
 
 const isNamedColor = (color: string): color is ForegroundColorName =>
 	foregroundColorNames.includes(color as ForegroundColorName);
@@ -36,6 +37,10 @@ const colorize = (
 	}
 
 	if (color.startsWith('#')) {
+		if (!hexRegex.test(color)) {
+			return text;
+		}
+
 		return type === 'foreground'
 			? chalk.hex(color)(text)
 			: chalk.bgHex(color)(text);
@@ -49,6 +54,10 @@ const colorize = (
 		}
 
 		const value = Number(matches.groups!['value']);
+
+		if (value > 255) {
+			return text;
+		}
 
 		return type === 'foreground'
 			? chalk.ansi256(value)(text)
@@ -66,6 +75,10 @@ const colorize = (
 		const firstValue = Number(red);
 		const secondValue = Number(green);
 		const thirdValue = Number(blue);
+
+		if (firstValue > 255 || secondValue > 255 || thirdValue > 255) {
+			return text;
+		}
 
 		return type === 'foreground'
 			? chalk.rgb(firstValue, secondValue, thirdValue)(text)

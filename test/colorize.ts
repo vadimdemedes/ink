@@ -21,6 +21,16 @@ for (const type of ['foreground', 'background'] as const) {
 	});
 }
 
+for (const type of ['foreground', 'background'] as const) {
+	test(`ANSI 256 ${type} colors allow whitespace around the value`, (t: TestContext) => {
+		const prefix = type === 'foreground' ? 38 : 48;
+		const reset = type === 'foreground' ? 39 : 49;
+		const expected = `\u{1B}[${prefix};5;194mTest\u{1B}[${reset}m`;
+
+		t.assert.strictEqual(colorize('Test', 'ansi256(  194  )', type), expected);
+	});
+}
+
 for (const color of [
 	'level',
 	'constructor',
@@ -29,6 +39,11 @@ for (const color of [
 	'unknown',
 	'rgb(23 2, 131, 136)',
 	'rgb(232, , 136)',
+	'rgb(256, 131, 136)',
+	'ansi256(256)',
+	'#gggggg',
+	'#12345',
+	'#1234567',
 ]) {
 	for (const type of ['foreground', 'background'] as const) {
 		test(`ignores invalid ${type} color ${color}`, (t: TestContext) => {
