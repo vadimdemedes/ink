@@ -78,6 +78,11 @@ export type Key = {
 	backspace: boolean;
 
 	/**
+	Insert key was pressed. Always set by `useInput`, but optional for compatibility with existing `Key` objects.
+	*/
+	insert?: boolean;
+
+	/**
 	Delete key was pressed.
 	*/
 	delete: boolean;
@@ -191,6 +196,7 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 			shift: keypress.shift,
 			tab: keypress.name === 'tab',
 			backspace: keypress.name === 'backspace',
+			insert: keypress.name === 'insert',
 			delete: keypress.name === 'delete',
 			meta: keypress.meta,
 			// Kitty keyboard protocol modifiers

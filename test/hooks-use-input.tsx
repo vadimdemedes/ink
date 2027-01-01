@@ -198,6 +198,46 @@ test('useInput - handle backspace', async (t: TestContext) => {
 	t.assert.ok(ps.output.includes('exited'));
 });
 
+test('useInput - identifies Insert and preserves its modifiers', async (t: TestContext) => {
+	const stdin = createStdin();
+	const events: Array<{
+		input: string;
+		insert: boolean | undefined;
+		shift: boolean;
+		ctrl: boolean;
+	}> = [];
+
+	function Example() {
+		useInput((input, {insert, shift, ctrl}) => {
+			events.push({input, insert, shift, ctrl});
+		});
+		return null;
+	}
+
+	const {unmount} = await act(async () =>
+		render(<Example />, {stdin, stdout: createStdout(), patchConsole: false}),
+	);
+	t.after(unmount);
+
+	await act(async () => {
+		emitReadable(stdin, '\u{1B}[2~');
+		emitReadable(stdin, '\u{1B}[2;2~');
+		emitReadable(stdin, '\u{1B}[2;5~');
+		emitReadable(stdin, '\u{1B}[57425u'); // Kitty keypad Insert
+		emitReadable(stdin, '\u{1B}[3~'); // Delete
+		emitReadable(stdin, 'a');
+	});
+
+	t.assert.deepStrictEqual(events, [
+		{input: '', insert: true, shift: false, ctrl: false},
+		{input: '', insert: true, shift: true, ctrl: false},
+		{input: '', insert: true, shift: false, ctrl: true},
+		{input: '', insert: true, shift: false, ctrl: false},
+		{input: '', insert: false, shift: false, ctrl: false},
+		{input: 'a', insert: false, shift: false, ctrl: false},
+	]);
+});
+
 test('useInput - handle delete', async (t: TestContext) => {
 	const ps = term('use-input', ['delete']);
 	ps.write('\u{1B}[3~');
