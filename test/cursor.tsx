@@ -93,6 +93,42 @@ function InputApp() {
 	);
 }
 
+function MutatedPositionApp({x}: {readonly x: number}) {
+	const {setCursorPosition} = useCursor();
+	const [position] = useState({x: 2, y: 0});
+
+	position.x = x;
+	setCursorPosition(position);
+
+	return <Text>Input</Text>;
+}
+
+test("mutating a position object doesn't interfere with positioning", async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+
+	const app = render(<MutatedPositionApp x={2} />, {
+		stdout,
+		stdin,
+		interactive: true,
+	});
+	await delay(50);
+
+	const writesBeforeRerender = getWriteCalls(stdout).length;
+	app.rerender(<MutatedPositionApp x={5} />);
+	await delay(50);
+
+	const rerenderOutput = getWriteCalls(stdout)
+		.slice(writesBeforeRerender)
+		.join('');
+	t.assert.ok(
+		rerenderOutput.includes(ansiEscapes.cursorTo(5)),
+		'cursor should move to column 5 after rerender with the same position object',
+	);
+
+	app.unmount();
+});
+
 test('cursor is shown at specified position after render', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
