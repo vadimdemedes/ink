@@ -48,17 +48,17 @@ const useFocus = ({
 	const id = customId ?? generatedId;
 
 	useEffect(() => {
-		add(id, {autoFocus});
+		add(id);
 
 		return () => {
 			remove(id);
 		};
-	}, [id, autoFocus, add, remove]);
+	}, [id, add, remove]);
 
 	useEffect(() => {
-		// Reapply active state when autoFocus changes and re-registers this component.
+		// Changing autoFocus must not move this component to the end of the Tab order.
 		if (isActive) {
-			activate(id);
+			activate(id, {autoFocus});
 		} else {
 			deactivate(id);
 		}

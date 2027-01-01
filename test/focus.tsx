@@ -622,6 +622,57 @@ test('focuses first non-disabled component', async (t: TestContext) => {
 	);
 });
 
+test('changing autoFocus preserves the current focus and Tab order', async (t: TestContext) => {
+	const stdout = createStdout();
+	const stdin = createStdin();
+	const form = (shouldAutoFocus: boolean) => (
+		<Box flexDirection="column">
+			<Item label="First" autoFocus={false} />
+			<Item label="Second" autoFocus={shouldAutoFocus} />
+			<Item label="Third" autoFocus={false} />
+		</Box>
+	);
+	let instance!: ReturnType<typeof render>;
+	await act(async () => {
+		instance = render(form(false), {
+			stdout,
+			stdin,
+			debug: true,
+			concurrent: true,
+		});
+	});
+	t.after(async () => {
+		await act(async () => {
+			instance.unmount();
+		});
+	});
+
+	await act(async () => {
+		instance.rerender(form(true));
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔\nThird');
+
+	await act(async () => {
+		instance.rerender(form(false));
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔\nThird');
+
+	await act(async () => {
+		emitReadable(stdin, '\t');
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond\nThird ✔');
+
+	await act(async () => {
+		instance.rerender(form(true));
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond\nThird ✔');
+
+	await act(async () => {
+		emitReadable(stdin, '\u{1B}[Z');
+	});
+	t.assert.strictEqual(stdout.get(), 'First\nSecond ✔\nThird');
+});
+
 test('changing autoFocus does not reactivate disabled components', async (t: TestContext) => {
 	const stdout = createStdout();
 	const stdin = createStdin();
