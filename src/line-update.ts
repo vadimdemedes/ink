@@ -36,22 +36,29 @@ export default function lineUpdate(
 		return full;
 	}
 
-	const previousText = previous.replaceAll(sgr, '');
-	const nextText = next.replaceAll(sgr, '');
-	if (control.test(previousText) || control.test(nextText)) {
-		return full;
-	}
-
-	// eslint-disable-next-line unicorn/prefer-iterator-to-array -- Iterator helpers are not in the project's ES2024 library.
-	const codes = [...next.matchAll(sgr)];
+	// Only styles in the shared prefix need to be replayed.
+	const codes: RegExpExecArray[] = [];
 	let textLimit = commonLength;
-	for (const match of codes) {
+	for (const match of next.matchAll(sgr)) {
 		if (match.index >= commonLength) {
 			break;
 		}
 
 		// A difference inside an SGR sequence must repaint from before that sequence.
 		textLimit -= Math.min(match[0].length, commonLength - match.index);
+
+		// If the prefix is all SGR, there's no text to skip.
+		if (textLimit === 0) {
+			return full;
+		}
+
+		codes.push(match);
+	}
+
+	const previousText = previous.replaceAll(sgr, '');
+	const nextText = next.replaceAll(sgr, '');
+	if (control.test(previousText) || control.test(nextText)) {
+		return full;
 	}
 
 	let textLength = 0;
