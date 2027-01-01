@@ -207,6 +207,8 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 			// reportAllKeysAsEscapeCodes flag is enabled), suppress non-printable
 			// Functional and modifier keys do not produce text input.
 			input = keypress.isPrintable ? (keypress.text ?? keypress.name) : '';
+		} else if (keypress.text !== undefined) {
+			input = keypress.text;
 		} else if (keypress.ctrl) {
 			// Keypress.name is guaranteed non-undefined by parseKeypress,
 			// but guard defensively since a TypeError here would crash the
@@ -229,8 +231,10 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
 			input = input.slice(1);
 		}
 
+		// Only plain text lacks an explicit Shift modifier.
 		if (
 			!keypress.isKittyProtocol &&
+			keypress.text === undefined &&
 			input.length === 1 &&
 			/[A-Z]/.test(input)
 		) {
