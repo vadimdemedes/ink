@@ -254,6 +254,35 @@ function UserInput({test}: {readonly test: string | undefined}) {
 			return;
 		}
 
+		if (
+			test === 'rxvtCtrlF1' &&
+			input === '' &&
+			key.ctrl &&
+			key.functionKey === 1
+		) {
+			exit();
+			return;
+		}
+
+		if (
+			test === 'rxvtCtrlF2' &&
+			input === '' &&
+			key.ctrl &&
+			key.functionKey === 2
+		) {
+			exit();
+			return;
+		}
+
+		if (
+			test === 'pastedRxvtCtrlF1' &&
+			input === 'hello' &&
+			key.functionKey === 1
+		) {
+			exit();
+			return;
+		}
+
 		if (test === 'unmappedCtrlSequence' && input === 'q') {
 			exit();
 			return;
