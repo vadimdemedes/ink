@@ -1,4 +1,5 @@
 import process from 'node:process';
+import os from 'node:os';
 import * as path from 'node:path';
 import url from 'node:url';
 import {createRequire} from 'node:module';
@@ -247,4 +248,68 @@ test('instances waiting for exit share one beforeExit listener', async (t: TestC
 		process.listenerCount('beforeExit'),
 		beforeExitListenerCount,
 	);
+});
+
+const barCursorShape = '\u{1B}[6 q';
+const resetCursorShape = '\u{1B}[0 q';
+
+test(
+	'restore the cursor shape on SIGINT',
+	// eslint-disable-next-line node-test/no-skip-test -- Windows terminates the process without delivering the signal.
+	{skip: process.platform === 'win32'},
+	async (t: TestContext) => {
+		const term = spawn(
+			process.execPath,
+			[
+				'--import=tsx',
+				path.join(__dirname, './fixtures/cursor-shape-sigint.tsx'),
+			],
+			{
+				name: 'xterm-color',
+				cols: 100,
+				cwd: __dirname,
+				env: {
+					...process.env,
+					// eslint-disable-next-line @typescript-eslint/naming-convention
+					CI: 'false',
+					// eslint-disable-next-line @typescript-eslint/naming-convention
+					NODE_NO_WARNINGS: '1',
+				},
+			},
+		);
+
+		let output = '';
+		let isSignalSent = false;
+
+		term.onData(data => {
+			output += data;
+
+			// The frame is written after the cursor shape.
+			if (isSignalSent || !output.includes('Hello World')) {
+				return;
+			}
+
+			isSignalSent = true;
+			term.kill('SIGINT');
+		});
+
+		const exit = await new Promise<{exitCode: number; signal?: number}>(
+			resolve => {
+				term.onExit(resolve);
+			},
+		);
+
+		const barIndex = output.indexOf(barCursorShape);
+		t.assert.notStrictEqual(barIndex, -1);
+		t.assert.ok(output.slice(barIndex).includes(resetCursorShape));
+		t.assert.strictEqual(exit.signal, os.constants.signals.SIGINT);
+	},
+);
+
+test('restore the cursor shape when the React tree throws', async (t: TestContext) => {
+	const output = await run('cursor-shape-throw');
+	const barIndex = output.indexOf(barCursorShape);
+	t.assert.notStrictEqual(barIndex, -1);
+	t.assert.ok(output.slice(barIndex).includes(resetCursorShape));
+	t.assert.ok(output.includes('errored'));
 });

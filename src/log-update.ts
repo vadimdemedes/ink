@@ -4,7 +4,9 @@ import lineUpdate from './line-update.js';
 import type {OutputStream} from './stream.js';
 import {
 	type CursorPosition,
+	type CursorShape,
 	cursorPositionChanged,
+	createCursorShapeState,
 	buildCursorSuffix,
 	buildCursorOnlySequence,
 	buildReturnToBottomPrefix,
@@ -13,7 +15,7 @@ import {
 	hideCursorEscape,
 } from './cursor-helpers.js';
 
-export type {CursorPosition} from './cursor-helpers.js';
+export type {CursorPosition, CursorShape} from './cursor-helpers.js';
 
 export type LogUpdate = {
 	clear: () => void;
@@ -21,6 +23,7 @@ export type LogUpdate = {
 	reset: () => void;
 	sync: (text: string) => void;
 	setCursorPosition: (position: CursorPosition | undefined) => void;
+	setCursorShape: (shape: CursorShape | undefined) => void;
 	isCursorDirty: () => boolean;
 	willRender: (text: string) => boolean;
 	// Where the last render or sync left the real cursor, relative to the top of that frame. Undefined when no cursor position was active or after clear, reset or done.
@@ -50,6 +53,7 @@ const createStandard = (
 	// The rows the cursor was last placed in, which `clear` finds its row in after the terminal resizes.
 	let previousViewportRows = Infinity;
 	let wasCursorShown = false;
+	const cursorShape = createCursorShapeState();
 
 	const getActiveCursor = () => (isCursorDirty ? cursorPosition : undefined);
 	const hasChanges = (
@@ -60,7 +64,9 @@ const createStandard = (
 			activeCursor,
 			previousCursorPosition,
 		);
-		return text !== previousOutput || hasCursorChanged;
+		return (
+			text !== previousOutput || hasCursorChanged || cursorShape.isPending()
+		);
 	};
 
 	const render = (text: string) => {
@@ -82,6 +88,11 @@ const createStandard = (
 			return false;
 		}
 
+		const shapeEscape = cursorShape.take();
+		if (shapeEscape !== '') {
+			stream.write(shapeEscape);
+		}
+
 		const lines = text.split('\n');
 		const cursorSuffix = buildCursorSuffix(
 			lines.length - 1,
@@ -99,7 +110,7 @@ const createStandard = (
 					viewportRows: getViewportRows(stream),
 				}),
 			);
-		} else {
+		} else if (text !== previousOutput) {
 			previousOutput = text;
 			const returnPrefix = buildReturnToBottomPrefix(
 				wasCursorShown,
@@ -136,6 +147,11 @@ const createStandard = (
 	};
 
 	render.done = () => {
+		const shapeEscape = cursorShape.restore();
+		if (shapeEscape !== '') {
+			stream.write(shapeEscape);
+		}
+
 		if (previousCursorPosition) {
 			// Leave the terminal at the output bottom before discarding the cursor position.
 			stream.write(
@@ -167,6 +183,11 @@ const createStandard = (
 		const activeCursor = isCursorDirty ? cursorPosition : undefined;
 		isCursorDirty = false;
 
+		const shapeEscape = cursorShape.take();
+		if (shapeEscape !== '') {
+			stream.write(shapeEscape);
+		}
+
 		const lines = text.split('\n');
 		previousOutput = text;
 		previousLineCount = lines.length;
@@ -195,7 +216,11 @@ const createStandard = (
 		isCursorDirty = true;
 	};
 
-	render.isCursorDirty = () => isCursorDirty;
+	render.setCursorShape = (shape: CursorShape | undefined) => {
+		cursorShape.set(shape);
+	};
+
+	render.isCursorDirty = () => isCursorDirty || cursorShape.isPending();
 	render.willRender = (text: string) => hasChanges(text, getActiveCursor());
 	render.getCursorPosition = () => previousCursorPosition;
 
@@ -216,6 +241,7 @@ const createIncremental = (
 	// The rows the cursor was last placed in, which `clear` finds its row in after the terminal resizes.
 	let previousViewportRows = Infinity;
 	let wasCursorShown = false;
+	const cursorShape = createCursorShapeState();
 
 	const getActiveCursor = () => (isCursorDirty ? cursorPosition : undefined);
 	const hasChanges = (
@@ -226,7 +252,9 @@ const createIncremental = (
 			activeCursor,
 			previousCursorPosition,
 		);
-		return text !== previousOutput || hasCursorChanged;
+		return (
+			text !== previousOutput || hasCursorChanged || cursorShape.isPending()
+		);
 	};
 
 	const render = (text: string) => {
@@ -248,6 +276,11 @@ const createIncremental = (
 			return false;
 		}
 
+		const shapeEscape = cursorShape.take();
+		if (shapeEscape !== '') {
+			stream.write(shapeEscape);
+		}
+
 		const areColumnsUnchanged = previousColumns === stream.columns;
 		previousColumns = stream.columns;
 		const nextLines = text.split('\n');
@@ -267,6 +300,11 @@ const createIncremental = (
 			previousCursorPosition = activeCursor ? {...activeCursor} : undefined;
 			previousViewportRows = getViewportRows(stream);
 			wasCursorShown = activeCursor !== undefined;
+			return true;
+		}
+
+		// Only the cursor shape changed, and that was written above.
+		if (text === previousOutput && !hasCursorChanged) {
 			return true;
 		}
 
@@ -386,6 +424,11 @@ const createIncremental = (
 	};
 
 	render.done = () => {
+		const shapeEscape = cursorShape.restore();
+		if (shapeEscape !== '') {
+			stream.write(shapeEscape);
+		}
+
 		if (previousCursorPosition) {
 			// Leave the terminal at the output bottom before discarding the cursor position.
 			stream.write(
@@ -417,6 +460,11 @@ const createIncremental = (
 		const activeCursor = isCursorDirty ? cursorPosition : undefined;
 		isCursorDirty = false;
 
+		const shapeEscape = cursorShape.take();
+		if (shapeEscape !== '') {
+			stream.write(shapeEscape);
+		}
+
 		previousColumns = stream.columns;
 		const lines = text.split('\n');
 		previousOutput = text;
@@ -446,7 +494,11 @@ const createIncremental = (
 		isCursorDirty = true;
 	};
 
-	render.isCursorDirty = () => isCursorDirty;
+	render.setCursorShape = (shape: CursorShape | undefined) => {
+		cursorShape.set(shape);
+	};
+
+	render.isCursorDirty = () => isCursorDirty || cursorShape.isPending();
 	render.willRender = (text: string) => hasChanges(text, getActiveCursor());
 	render.getCursorPosition = () => previousCursorPosition;
 

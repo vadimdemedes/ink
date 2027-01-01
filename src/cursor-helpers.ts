@@ -10,6 +10,67 @@ const hideCursorEscape = '\u{1B}[?25l';
 
 export {showCursorEscape, hideCursorEscape};
 
+export type CursorShape =
+	| 'default'
+	| 'block'
+	| 'bar'
+	| 'underline'
+	| 'blinking-block'
+	| 'blinking-bar'
+	| 'blinking-underline';
+
+const cursorShapeCodes: Record<CursorShape, number> = {
+	default: 0,
+	'blinking-block': 1,
+	block: 2,
+	'blinking-underline': 3,
+	underline: 4,
+	'blinking-bar': 5,
+	bar: 6,
+};
+
+// DECSCUSR (`CSI Ps SP q`). `undefined` means no component owns the shape, which restores the terminal's own shape.
+const buildCursorShapeEscape = (shape: CursorShape | undefined): string =>
+	`\u{1B}[${cursorShapeCodes[shape ?? 'default']} q`;
+
+export type CursorShapeState = {
+	set: (shape: CursorShape | undefined) => void;
+	isPending: () => boolean;
+	// Returns the bytes that apply the requested shape, or an empty string when the terminal already has it.
+	take: () => string;
+	// Returns the bytes that restore the terminal's own shape, or an empty string when Ink never changed it. The requested shape is kept, so the next render applies it again (for example after a suspended terminal is resumed).
+	restore: () => string;
+};
+
+// Tracks the shape `useCursor` requests separately from the shape last written to the terminal. Erasing the frame doesn't change the terminal's cursor shape, so this state survives `clear()` and `reset()`.
+export const createCursorShapeState = (): CursorShapeState => {
+	let requestedShape: CursorShape | undefined;
+	let writtenShape: CursorShape | undefined;
+
+	return {
+		set(shape) {
+			requestedShape = shape;
+		},
+		isPending: () => requestedShape !== writtenShape,
+		take() {
+			if (requestedShape === writtenShape) {
+				return '';
+			}
+
+			writtenShape = requestedShape;
+			return buildCursorShapeEscape(requestedShape);
+		},
+		restore() {
+			if (writtenShape === undefined) {
+				return '';
+			}
+
+			writtenShape = undefined;
+			return buildCursorShapeEscape(undefined);
+		},
+	};
+};
+
 /**
 Compare two cursor positions. Returns true if they differ.
 */
