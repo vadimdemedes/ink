@@ -51,10 +51,7 @@ export const renderStaticOutput = (
 	}
 
 	const staticOutput = new Output({
-		width:
-			yogaNode.getComputedLeft() +
-			yogaNode.getComputedWidth() +
-			yogaNode.getComputedMargin(Yoga.EDGE_RIGHT),
+		width: node.yogaNode!.getComputedWidth(),
 		height:
 			yogaNode.getComputedTop() +
 			yogaNode.getComputedHeight() +

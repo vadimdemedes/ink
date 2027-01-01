@@ -430,18 +430,41 @@ export default class Output {
 	}
 
 	// Clipping works in terminal columns. A wide character (e.g. CJK) occupies two cells, so when a clip edge falls between its halves, the character must be replaced by a space that keeps its styles, otherwise its background disappears and the rest of the line shifts by a column.
-	sliceLineToColumns(line: string, from: number, to: number): string {
+	sliceLineToColumns(
+		line: string | ReadonlyArray<StyledChar | undefined>,
+		from: number,
+		to: number,
+	): string {
 		if (from >= to) {
 			return '';
 		}
 
+		const characters =
+			typeof line === 'string' ? this.caches.getStyledChars(line) : line;
 		const result: StyledChar[] = [];
 		let column = 0;
 
-		for (const character of this.caches.getStyledChars(line)) {
+		for (const character of characters) {
+			if (character === undefined) {
+				break;
+			}
+
 			const width = this.caches.getStringWidth(character.value);
 			const start = column;
 			column += width;
+
+			if (width === 0) {
+				// A zero-width character (combining mark, variation selector) adds no column of its own, so the left edge can never cut through it. It belongs to the cell before it and follows that cell through the clip; at the start of a line it has no base cell, and then only the left edge decides.
+				if (start >= to) {
+					break;
+				}
+
+				if (from === 0 || start > from) {
+					result.push(character);
+				}
+
+				continue;
+			}
 
 			if (column <= from) {
 				continue;
@@ -492,7 +515,10 @@ export default class Output {
 		const generatedOutput = output
 			.map(line =>
 				// Holes are skipped, see https://github.com/vadimdemedes/ink/pull/564#issuecomment-1637022742
-				styledCharsToString(line).trimEnd(),
+				(line.length > this.width
+					? this.sliceLineToColumns(line, 0, this.width)
+					: styledCharsToString(line)
+				).trimEnd(),
 			)
 			.join('\n');
 
