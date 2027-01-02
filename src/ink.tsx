@@ -12,6 +12,7 @@ import {type FiberRoot} from 'react-reconciler';
 import Yoga from 'yoga-layout';
 import wrapAnsi from 'wrap-ansi';
 import {getWindowSize} from './utils.js';
+import type {WindowSize} from './hooks/use-window-size.js';
 import reconciler, {connectToDevTools} from './reconciler.js';
 import render, {renderStaticOutput} from './renderer.js';
 import * as dom from './dom.js';
@@ -331,11 +332,11 @@ export default class Ink {
 	Whether this instance is using concurrent rendering mode.
 	*/
 	readonly isConcurrent: boolean;
+	readonly windowSizeListeners?: Set<(size: WindowSize) => void>;
 
 	resized = () => {
-		const {columns: currentWidth, rows: currentHeight} = getWindowSize(
-			this.options.stdout,
-		);
+		const size = getWindowSize(this.options.stdout);
+		const {columns: currentWidth, rows: currentHeight} = size;
 
 		// We clear the screen when decreasing terminal width to prevent duplicate overlapping re-renders. Decreasing the height with a cursor shown also drops the frame rows below the cursor, so erase what is left and render the frame again.
 		if (
@@ -351,10 +352,24 @@ export default class Ink {
 
 		this.calculateLayout();
 		dom.emitLayoutListeners(this.rootNode);
-		this.onRender();
+
+		const {windowSizeListeners} = this;
+		if (windowSizeListeners && windowSizeListeners.size > 0) {
+			// Let React batch resizes in the same turn and commit before the deferred paint.
+			// @ts-expect-error Types require 5 arguments (fn, a, b, c, d) but only fn is needed at runtime.
+			reconciler.discreteUpdates(() => {
+				for (const listener of windowSizeListeners) {
+					listener(size);
+				}
+			});
+			// Let the paint record the new height. It needs the previous height to restore clipped rows.
+			this.requestRender('immediate');
+		} else {
+			this.onRender();
+			this.lastTerminalHeight = currentHeight;
+		}
 
 		this.lastTerminalWidth = currentWidth;
-		this.lastTerminalHeight = currentHeight;
 	};
 
 	resolveExitPromise: (result?: unknown) => void = () => {};
@@ -718,6 +733,10 @@ export default class Ink {
 		}
 
 		if (this.interactive) {
+			if (this.usesDeferredPaint()) {
+				this.windowSizeListeners = new Set();
+			}
+
 			options.stdout.on('resize', this.resized);
 
 			this.unsubscribeResize = () => {

@@ -3,7 +3,7 @@ import test, {type TestContext} from 'node:test';
 import ansiEscapes from 'ansi-escapes';
 import delay from 'delay';
 import stripAnsi from 'strip-ansi';
-import React, {useLayoutEffect} from 'react';
+import React, {Suspense, use, useEffect, useLayoutEffect} from 'react';
 import {
 	render,
 	Box,
@@ -90,6 +90,180 @@ test('useWindowSize returns current terminal dimensions and updates on resize', 
 	await delay(100);
 
 	t.assert.ok(stripAnsi(getWriteContents(stdout).at(-1)!).includes('60x20'));
+});
+
+for (const isConcurrent of [false, true]) {
+	for (const isIncremental of [false, true]) {
+		test(`useWindowSize paints only the new layout on width decrease (concurrent: ${String(isConcurrent)}, incremental: ${String(isIncremental)})`, async (t: TestContext) => {
+			const stdout = createStdout(40);
+			stdout.rows = 6;
+
+			function Example() {
+				const {columns} = useWindowSize();
+				return <Text>{columns >= 40 ? 'wide' : 'narrow'}</Text>;
+			}
+
+			const {unmount, waitUntilRenderFlush} = render(<Example />, {
+				stdout,
+				interactive: true,
+				alternateScreen: true,
+				concurrent: isConcurrent,
+				incrementalRendering: isIncremental,
+			});
+			t.after(unmount);
+			await waitUntilRenderFlush();
+			t.assert.ok(stripAnsi(stdout.getWrites().join('')).includes('wide'));
+
+			const before = stdout.getWrites().length;
+			stdout.columns = 30;
+			stdout.emit('resize');
+			await waitUntilRenderFlush();
+
+			t.assert.strictEqual(
+				stripAnsi(writesAfter(stdout, before).join('')),
+				'narrow\n',
+			);
+		});
+	}
+
+	test(`useWindowSize paints a burst of resizes once at the final width (concurrent: ${String(isConcurrent)})`, async (t: TestContext) => {
+		const stdout = createStdout(100);
+		const commits: number[] = [];
+		let paints = 0;
+
+		function Example() {
+			const {columns} = useWindowSize();
+			useLayoutEffect(() => {
+				commits.push(columns);
+			});
+			return <Text>{columns}</Text>;
+		}
+
+		const {unmount, waitUntilRenderFlush} = render(<Example />, {
+			stdout,
+			interactive: true,
+			concurrent: isConcurrent,
+			onRender() {
+				paints++;
+			},
+		});
+		t.after(unmount);
+		await waitUntilRenderFlush();
+
+		commits.length = 0;
+		paints = 0;
+		const before = stdout.getWrites().length;
+		for (let columns = 99; columns >= 90; columns--) {
+			stdout.columns = columns;
+			stdout.emit('resize');
+		}
+
+		await waitUntilRenderFlush();
+		t.assert.deepStrictEqual(commits, [90]);
+		t.assert.strictEqual(paints, 1);
+		t.assert.strictEqual(
+			stripAnsi(writesAfter(stdout, before).join('')),
+			'90\n',
+		);
+	});
+}
+
+const currentScreen = (stdout: FakeStdout) =>
+	reconstructTerminalLines(
+		stdout.getWrites().join('').replaceAll('\n', '\r\n'),
+		stdout.rows,
+	).filter(Boolean);
+
+test('useWindowSize still receives resizes while Suspense hides the component', async (t: TestContext) => {
+	const stdout = createStdout(80);
+	stdout.rows = 10;
+	const pending = new Promise<never>(() => {});
+
+	function Example() {
+		const {columns} = useWindowSize();
+		if (columns < 60) {
+			use(pending);
+		}
+
+		return <Text>{columns}</Text>;
+	}
+
+	const {unmount, waitUntilRenderFlush} = render(
+		<Suspense fallback={<Text>Loading</Text>}>
+			<Example />
+		</Suspense>,
+		{stdout, interactive: true, concurrent: true},
+	);
+	t.after(unmount);
+	await waitUntilRenderFlush();
+	t.assert.deepStrictEqual(currentScreen(stdout), ['80']);
+
+	stdout.columns = 40;
+	stdout.emit('resize');
+	await waitUntilRenderFlush();
+	t.assert.deepStrictEqual(currentScreen(stdout), ['Loading']);
+
+	stdout.columns = 90;
+	stdout.emit('resize');
+	await waitUntilRenderFlush();
+	t.assert.deepStrictEqual(currentScreen(stdout), ['90']);
+});
+
+test('useWindowSize does not repaint after an effect clears the resized frame', async (t: TestContext) => {
+	const stdout = createStdout(80);
+	stdout.rows = 10;
+	let clear = () => {};
+
+	function Example() {
+		const {columns} = useWindowSize();
+		useEffect(() => {
+			if (columns === 40) {
+				clear();
+			}
+		}, [columns]);
+
+		return <Text>{columns}</Text>;
+	}
+
+	const instance = render(<Example />, {stdout, interactive: true});
+	t.after(instance.unmount);
+	clear = instance.clear;
+	await instance.waitUntilRenderFlush();
+	t.assert.deepStrictEqual(currentScreen(stdout), ['80']);
+
+	stdout.columns = 40;
+	stdout.emit('resize');
+	await instance.waitUntilRenderFlush();
+
+	t.assert.deepStrictEqual(currentScreen(stdout), []);
+});
+
+test('useWindowSize restores a clipped frame when the alternate screen grows', async (t: TestContext) => {
+	const stdout = createStdout(40);
+	stdout.rows = 2;
+
+	function Example() {
+		const {columns} = useWindowSize();
+		return <Text>{`${columns} columns\nsecond\nthird`}</Text>;
+	}
+
+	const {unmount, waitUntilRenderFlush} = render(<Example />, {
+		stdout,
+		interactive: true,
+		alternateScreen: true,
+	});
+	t.after(unmount);
+	await waitUntilRenderFlush();
+
+	const before = stdout.getWrites().length;
+	stdout.rows = 3;
+	stdout.emit('resize');
+	await waitUntilRenderFlush();
+
+	t.assert.strictEqual(
+		stripAnsi(writesAfter(stdout, before).join('')),
+		'40 columns\nsecond\nthird',
+	);
 });
 
 test('useWindowSize removes resize listener on unmount', async (t: TestContext) => {
