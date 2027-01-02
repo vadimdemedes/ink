@@ -172,6 +172,8 @@ export type Instance = {
 
 	This can be used after `rerender()` when you need to run code only after the frame is written. To wait for the frame of a state update, call `waitUntilRenderFlush()` from `useApp()` in an effect that depends on that state.
 
+	In concurrent mode, React holds updates inside `act()` back until its callback returns, so call this after `act()` instead of inside it.
+
 	@example
 	```jsx
 	const {rerender, waitUntilRenderFlush} = render(<MyApp step="loading" />);

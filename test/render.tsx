@@ -38,6 +38,7 @@ import {type RenderMetrics, homeAndEraseDown} from '../src/ink.js';
 import {bsu, esu} from '../src/write-synchronized.js';
 import instances from '../src/instances.js';
 import {type DOMElement} from '../src/dom.js';
+import {act} from './helpers/act.js';
 import {createStdin, emitReadable} from './helpers/create-stdin.js';
 import createStdout from './helpers/create-stdout.js';
 import {reconstructTerminalLines} from './helpers/reconstruct-terminal.js';
@@ -3179,6 +3180,33 @@ for (const isConcurrent of [false, true]) {
 		await nextImmediate();
 		unmount();
 		await flushed;
+	});
+
+	test(`waitUntilRenderFlush resolves inside act() - ${mode}`, async (t: TestContext) => {
+		const {Example, rerender, updateStatus, flush, output} =
+			await renderFlushExample(t, isConcurrent);
+		const didFlushInTime = async () => {
+			const didFlush = async () => {
+				await flush();
+				return true;
+			};
+
+			return Promise.race([didFlush(), delay(1000, {value: false})]);
+		};
+
+		await act(async () => {
+			rerender(<Example step="second" />);
+			t.assert.ok(await didFlushInTime());
+		});
+		await flush();
+		t.assert.ok(output().includes('second'));
+
+		await act(async () => {
+			updateStatus('updated');
+			t.assert.ok(await didFlushInTime());
+		});
+		await flush();
+		t.assert.ok(output().includes('updated'));
 	});
 
 	test(`waitUntilRenderFlush resolves while a fake clock is installed - ${mode}`, async (t: TestContext) => {
