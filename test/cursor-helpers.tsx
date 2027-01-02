@@ -6,6 +6,7 @@ import {
 	buildReturnToBottom,
 	buildCursorOnlySequence,
 	buildReturnToBottomPrefix,
+	normalizeCursorPosition,
 } from '../src/cursor-helpers.js';
 
 const showCursorEscape = '\u{1B}[?25h';
@@ -130,4 +131,31 @@ test('buildReturnToBottomPrefix - with undefined previousCursorPosition still hi
 		result,
 		hideCursorEscape + buildReturnToBottom(4, undefined),
 	);
+});
+
+// NormalizeCursorPosition
+
+test('normalizeCursorPosition - truncates fractional coordinates', (t: TestContext) => {
+	t.assert.deepStrictEqual(normalizeCursorPosition({x: 1.9, y: 2.1}), {
+		x: 1,
+		y: 2,
+	});
+});
+
+test('normalizeCursorPosition - clamps negative coordinates to zero', (t: TestContext) => {
+	t.assert.deepStrictEqual(normalizeCursorPosition({x: -2, y: -1}), {
+		x: 0,
+		y: 0,
+	});
+});
+
+test('normalizeCursorPosition - treats non-finite coordinates as zero', (t: TestContext) => {
+	t.assert.deepStrictEqual(normalizeCursorPosition({x: NaN, y: Infinity}), {
+		x: 0,
+		y: 0,
+	});
+});
+
+test('normalizeCursorPosition - keeps undefined undefined', (t: TestContext) => {
+	t.assert.strictEqual(normalizeCursorPosition(undefined), undefined);
 });
