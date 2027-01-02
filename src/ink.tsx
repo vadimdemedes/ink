@@ -960,10 +960,13 @@ export default class Ink {
 			pendingLanes?: number;
 			callbackNode?: unknown;
 		};
+		const {callbackNode} = concurrentContainer;
 		return (
 			(concurrentContainer.pendingLanes ?? 0) !== 0 &&
-			concurrentContainer.callbackNode !== undefined &&
-			concurrentContainer.callbackNode !== null
+			typeof callbackNode === 'object' &&
+			callbackNode !== null &&
+			// Inside `act()`, React sets an empty object here instead of a scheduler task, and holds the work back until the `act()` callback returns. Waiting for it there would never end.
+			'callback' in callbackNode
 		);
 	}
 

@@ -3031,6 +3031,8 @@ Returns a promise that settles after pending render output is flushed to stdout.
 
 Useful when you need to run code only after a frame is written. To wait for the frame of a state update, see [`useApp()`](#waituntilrenderflush).
 
+In concurrent mode, React holds updates inside `act()` back until its callback returns, so call this after `act()` instead of inside it.
+
 ```jsx
 const {rerender, waitUntilRenderFlush} = render(<MyApp step="loading" />);
 
