@@ -274,6 +274,7 @@ export default class Ink {
 	private readonly options: Options;
 	private readonly log: LogUpdate;
 	private cursorPosition: CursorPosition | undefined;
+	private cursorPositionOwner: unknown;
 	private cursorShapeOwner: unknown;
 	private readonly throttledLog:
 		LogUpdate | DebouncedFunc<(output: string) => void>;
@@ -376,9 +377,17 @@ export default class Ink {
 		this.unmount();
 	};
 
-	setCursorPosition = (position: CursorPosition | undefined): void => {
-		this.cursorPosition = position;
-		this.log.setCursorPosition(position);
+	setCursorPosition = (
+		position: CursorPosition | undefined,
+		owner: unknown,
+	): void => {
+		// One component owns the position at a time: the last one to set it. Only that owner can clear it, so another component's cleanup, which can run after the new owner's request in the same commit, doesn't hide the cursor.
+		if (position !== undefined || owner === this.cursorPositionOwner) {
+			this.cursorPosition = position;
+			this.cursorPositionOwner = position === undefined ? undefined : owner;
+		}
+
+		this.log.setCursorPosition(this.cursorPosition);
 	};
 
 	setCursorShape = (shape: CursorShape | undefined, owner: unknown): void => {
@@ -387,7 +396,7 @@ export default class Ink {
 			return;
 		}
 
-		// One component owns the shape at a time: the last one to request it. Only that owner can release it, so another component's cleanup, which can run after the new owner's request in the same commit, doesn't reset it.
+		// The shape has one owner at a time, the same as the position.
 		if (shape === undefined) {
 			if (owner !== this.cursorShapeOwner) {
 				return;
