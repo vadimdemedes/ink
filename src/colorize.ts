@@ -9,7 +9,8 @@ type ColorType = 'foreground' | 'background';
 const rgbRegex =
 	/^rgb\(\s*(?<red>\d+)\s*,\s*(?<green>\d+)\s*,\s*(?<blue>\d+)\s*\)$/;
 const ansiRegex = /^ansi256\(\s*(?<value>\d+)\s*\)$/;
-const hexRegex = /^#(?:[\da-f]{3}|[\da-f]{6})$/i;
+// Terminals have no alpha channel. Chalk reads the first 3 or 6 digits, so the alpha in `#RGBA` and `#RRGGBBAA` is ignored.
+const hexRegex = /^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i;
 
 const isNamedColor = (color: string): color is ForegroundColorName =>
 	foregroundColorNames.includes(color as ForegroundColorName);
