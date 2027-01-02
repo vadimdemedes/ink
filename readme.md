@@ -2581,7 +2581,7 @@ const TextInput = () => {
 };
 ```
 
-Pass the cursor state on every render. When the component that set the position unmounts, the cursor is hidden. When the component that set the shape unmounts, the terminal's own shape is restored.
+Pass the cursor state on every render. When the component that set the position unmounts or is hidden by `<Suspense>` or `<Activity>`, the cursor is hidden. When that happens to the component that set the shape, the terminal's own shape is restored.
 
 See a full example at [examples/cursor-ime](examples/cursor-ime/cursor-ime.tsx).
 
@@ -2593,7 +2593,7 @@ Type: `object`
 
 Type: `object | undefined`
 
-Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to hide the cursor, unless a position was set with [`setCursorPosition()`](#setcursorpositionposition). If several components set a position, the last one to set it wins, and the cursor is hidden when that component unmounts or stops setting one.
+Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to stop setting a position, unless one was set with [`setCursorPosition()`](#setcursorpositionposition). If several components set a position, the last one to set it wins, and the cursor is hidden when that component unmounts or stops setting one.
 
 Use [`string-width`](https://github.com/sindresorhus/string-width) to calculate `x` for strings containing wide characters (CJK, emoji).
 
@@ -2620,7 +2620,7 @@ Terminals that don't support changing the cursor shape ignore it. Restoring the 
 
 #### setCursorPosition(position)
 
-`useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to hide the cursor.
+`useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to stop setting a position, which hides the cursor unless another component has set it.
 
 ### useIsScreenReaderEnabled()
 

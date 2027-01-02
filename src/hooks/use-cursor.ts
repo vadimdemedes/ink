@@ -1,10 +1,10 @@
-import {use, useRef, useCallback, useInsertionEffect} from 'react';
+import {use, useRef, useCallback, useLayoutEffect} from 'react';
 import CursorContext from '../components/CursorContext.js';
 import {type CursorPosition, type CursorShape} from '../log-update.js';
 
 type Options = {
 	/**
-	Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to hide the cursor, unless a position was set with `setCursorPosition()`. If several components set a position, the last one to set it wins, and the cursor is hidden when that component unmounts or stops setting one.
+	Cursor position relative to the Ink output. The cursor is shown at this position after every render. Omit it to stop setting a position, unless one was set with `setCursorPosition()`. If several components set a position, the last one to set it wins, and the cursor is hidden when that component unmounts or stops setting one.
 	*/
 	readonly position?: CursorPosition;
 
@@ -21,9 +21,9 @@ A React hook that controls the terminal cursor after each render.
 
 This is essential for IME (Input Method Editor) support, where the composing character is displayed at the cursor location, and useful for modal input, like a vim-style editor that switches between a block and a bar cursor.
 
-Pass the cursor state on every render. When the component that set the position unmounts, the cursor is hidden. When the component that set the shape unmounts, the terminal's own shape is restored.
+Pass the cursor state on every render. When the component that set the position unmounts or is hidden by `<Suspense>` or `<Activity>`, the cursor is hidden. When that happens to the component that set the shape, the terminal's own shape is restored.
 
-`useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to hide the cursor.
+`useCursor()` also returns `setCursorPosition()`, which sets the cursor position during render instead of passing it as an option. Pass `undefined` to stop setting a position, which hides the cursor unless another component has set it.
 */
 const useCursor = (options?: Options) => {
 	const context = use(CursorContext);
@@ -38,11 +38,10 @@ const useCursor = (options?: Options) => {
 		[],
 	);
 
-	// Propagate cursor state to log-update only during commit phase.
-	// useInsertionEffect runs before resetAfterCommit (which triggers onRender),
-	// and does NOT run for abandoned concurrent renders (e.g. suspended components).
-	// This prevents cursor state from leaking across render boundaries.
-	useInsertionEffect(() => {
+	// Propagate cursor state to log-update only during the commit phase.
+	// Ink paints after layout effects, so the state is part of the same frame.
+	// Layout effects don't run for abandoned concurrent renders, and React cleans them up when Suspense or Activity hides the component, so a hidden component doesn't keep the cursor.
+	useLayoutEffect(() => {
 		context.setCursorPosition(options?.position ?? positionRef.current, owner);
 		const shape = options?.shape;
 		if (shape !== undefined) {

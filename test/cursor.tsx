@@ -1,5 +1,5 @@
 import test, {type TestContext} from 'node:test';
-import React, {Suspense, memo, useEffect, useState} from 'react';
+import React, {Activity, Suspense, memo, useEffect, useState} from 'react';
 import ansiEscapes from 'ansi-escapes';
 import delay from 'delay';
 import {
@@ -1281,6 +1281,14 @@ function PositionBox({x}: {readonly x: number | undefined}) {
 	return <Text>box</Text>;
 }
 
+const MemoPositionBox = memo(PositionBox);
+
+function SetterBox({x}: {readonly x: number | undefined}) {
+	const {setCursorPosition} = useCursor();
+	setCursorPosition(x === undefined ? undefined : {x, y: 0});
+	return <Text>box</Text>;
+}
+
 function PositionOnly() {
 	useCursor({position: {x: 0, y: 0}});
 	return <Text>position</Text>;
@@ -1497,6 +1505,124 @@ for (const isConcurrent of [false, true]) {
 			const output = stdout.getWrites().slice(writesBefore).join('');
 			t.assert.ok(output.includes(hideCursorEscape));
 			t.assert.ok(!output.includes(showCursorEscape));
+		});
+
+		test(`useCursor (${mode}): setCursorPosition(undefined) does not hide the cursor of another component`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			const {unmount, waitUntilRenderFlush} = render(
+				<Box flexDirection="column">
+					<SetterBox x={1} />
+					<SetterBox x={undefined} />
+				</Box>,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+
+			const output = stdout.getWrites().join('');
+			t.assert.ok(output.includes(ansiEscapes.cursorTo(1)));
+			t.assert.ok(
+				output.lastIndexOf(showCursorEscape) >
+					output.lastIndexOf(hideCursorEscape),
+			);
+		});
+
+		test(`useCursor (${mode}): the last component to set a position wins until it unmounts`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function App({showSecond}: {readonly showSecond: boolean}) {
+				return (
+					<Box flexDirection="column">
+						<MemoPositionBox x={1} />
+						{showSecond ? <PositionBox x={2} /> : null}
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<App showSecond />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+
+			const mountOutput = stdout.getWrites().join('');
+			t.assert.ok(mountOutput.includes(ansiEscapes.cursorTo(2)));
+			t.assert.ok(!mountOutput.includes(ansiEscapes.cursorTo(1)));
+			const writesBefore = stdout.getWrites().length;
+
+			rerender(<App showSecond={false} />);
+			await waitUntilRenderFlush();
+
+			const output = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.ok(output.includes(hideCursorEscape));
+			t.assert.ok(!output.includes(showCursorEscape));
+		});
+
+		test(`useCursor (${mode}): releases the cursor while Activity hides the component`, async (t: TestContext) => {
+			const stdout = createStdout();
+
+			function Input() {
+				useCursor({position: {x: 1, y: 0}, shape: 'bar'});
+				return <Text>input</Text>;
+			}
+
+			function App({isHidden}: {readonly isHidden: boolean}) {
+				return (
+					<Box>
+						<Activity mode={isHidden ? 'hidden' : 'visible'}>
+							<Input />
+						</Activity>
+					</Box>
+				);
+			}
+
+			const {rerender, unmount, waitUntilRenderFlush} = render(
+				<App isHidden={false} />,
+				{
+					stdout,
+					interactive: true,
+					concurrent: isConcurrent,
+					incrementalRendering: incremental,
+				},
+			);
+			t.after(() => {
+				unmount();
+			});
+			await waitUntilRenderFlush();
+			let writesBefore = stdout.getWrites().length;
+
+			rerender(<App isHidden />);
+			await waitUntilRenderFlush();
+
+			const hiddenOutput = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.ok(hiddenOutput.includes(hideCursorEscape));
+			t.assert.ok(!hiddenOutput.includes(showCursorEscape));
+			t.assert.ok(hiddenOutput.includes(resetCursorShape));
+			writesBefore = stdout.getWrites().length;
+
+			rerender(<App isHidden={false} />);
+			await waitUntilRenderFlush();
+
+			const visibleOutput = stdout.getWrites().slice(writesBefore).join('');
+			t.assert.ok(visibleOutput.includes(barCursorShape));
+			t.assert.ok(visibleOutput.includes(ansiEscapes.cursorTo(1)));
+			t.assert.ok(visibleOutput.includes(showCursorEscape));
 		});
 	}
 }
