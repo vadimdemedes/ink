@@ -350,21 +350,21 @@ export default class Ink {
 
 		const {windowSizeListeners} = this;
 		if (windowSizeListeners && windowSizeListeners.size > 0) {
-			// Commit all useWindowSize updates together before painting the resized tree.
-			reconciler.flushSyncFromReconciler(() => {
+			// Let React batch resizes in the same turn and commit before the deferred paint.
+			// @ts-expect-error Types require 5 arguments (fn, a, b, c, d) but only fn is needed at runtime.
+			reconciler.discreteUpdates(() => {
 				for (const listener of windowSizeListeners) {
 					listener(size);
 				}
 			});
-			// Paint before recording the new height so a previously clipped frame can be restored.
+			// Let the paint record the new height. It needs the previous height to restore clipped rows.
 			this.requestRender('immediate');
-			this.flushDeferredRender();
 		} else {
 			this.onRender();
+			this.lastTerminalHeight = currentHeight;
 		}
 
 		this.lastTerminalWidth = currentWidth;
-		this.lastTerminalHeight = currentHeight;
 	};
 
 	resolveExitPromise: (result?: unknown) => void = () => {};

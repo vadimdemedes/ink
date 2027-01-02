@@ -1,4 +1,4 @@
-import {useState, useLayoutEffect} from 'react';
+import {useState, useEffect, useLayoutEffect} from 'react';
 import {getWindowSize} from '../utils.js';
 import instances from '../instances.js';
 import useStdout from './use-stdout.js';
@@ -23,19 +23,27 @@ A React hook that returns the current terminal window dimensions and re-renders 
 */
 const useWindowSize = (): WindowSize => {
 	const {stdout} = useStdout();
+	const listeners = instances.get(stdout)?.windowSizeListeners;
 	const [size, setSize] = useState<WindowSize>(() => getWindowSize(stdout));
 
-	// A resize can arrive after the first paint but before passive effects run.
+	// Subscribe before the first paint, since a resize can arrive before passive effects run.
+	// Unsubscribe in the passive cleanup below so hiding the tree with Suspense keeps it listening.
 	useLayoutEffect(() => {
-		const listeners = instances.get(stdout)?.windowSizeListeners;
+		if (!listeners) {
+			return;
+		}
+
+		listeners.add(setSize);
+		const current = getWindowSize(stdout);
+		setSize(previous =>
+			previous.columns === current.columns && previous.rows === current.rows
+				? previous
+				: current,
+		);
+	}, [stdout, listeners]);
+
+	useEffect(() => {
 		if (listeners) {
-			listeners.add(setSize);
-			const current = getWindowSize(stdout);
-			setSize(previous =>
-				previous.columns === current.columns && previous.rows === current.rows
-					? previous
-					: current,
-			);
 			return () => {
 				listeners.delete(setSize);
 			};
@@ -51,7 +59,7 @@ const useWindowSize = (): WindowSize => {
 		return () => {
 			stdout.off('resize', onResize);
 		};
-	}, [stdout]);
+	}, [stdout, listeners]);
 
 	return size;
 };
