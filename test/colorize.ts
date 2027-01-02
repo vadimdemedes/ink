@@ -31,6 +31,30 @@ for (const type of ['foreground', 'background'] as const) {
 	});
 }
 
+for (const [color, parameters] of [
+	['#f00', '2;255;0;0'],
+	['#F00', '2;255;0;0'],
+	['#f008', '2;255;0;0'],
+	['#12aBeF', '2;18;171;239'],
+	['#12aBeF80', '2;18;171;239'],
+	['rgb(0, 0, 0)', '2;0;0;0'],
+	['rgb(255, 255, 255)', '2;255;255;255'],
+	['ansi256(0)', '5;0'],
+	['ansi256(255)', '5;255'],
+] as const) {
+	for (const type of ['foreground', 'background'] as const) {
+		test(`applies ${type} color ${color}`, (t: TestContext) => {
+			const prefix = type === 'foreground' ? 38 : 48;
+			const reset = type === 'foreground' ? 39 : 49;
+
+			t.assert.strictEqual(
+				colorize('Test', color, type),
+				`\u{1B}[${prefix};${parameters}mTest\u{1B}[${reset}m`,
+			);
+		});
+	}
+}
+
 for (const color of [
 	'level',
 	'constructor',
@@ -40,10 +64,15 @@ for (const color of [
 	'rgb(23 2, 131, 136)',
 	'rgb(232, , 136)',
 	'rgb(256, 131, 136)',
+	'rgb(232, 256, 136)',
+	'rgb(232, 131, 256)',
 	'ansi256(256)',
 	'#gggggg',
+	'#ff00000g',
+	'#12',
 	'#12345',
 	'#1234567',
+	'#123456789',
 ]) {
 	for (const type of ['foreground', 'background'] as const) {
 		test(`ignores invalid ${type} color ${color}`, (t: TestContext) => {
