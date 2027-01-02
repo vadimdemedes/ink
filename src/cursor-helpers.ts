@@ -5,6 +5,23 @@ export type CursorPosition = {
 	y: number;
 };
 
+// Cursor positions are terminal cell coordinates, so they have to be whole
+// numbers. Fractions and non-finite values would otherwise end up in the
+// escape sequences themselves (`CSI 1.5 A`, `CSI NaN G`), which terminals
+// do not parse as cursor movements.
+const normalizeCursorCoordinate = (value: number): number =>
+	Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+
+export const normalizeCursorPosition = (
+	position: CursorPosition | undefined,
+): CursorPosition | undefined =>
+	position === undefined
+		? undefined
+		: {
+				x: normalizeCursorCoordinate(position.x),
+				y: normalizeCursorCoordinate(position.y),
+			};
+
 const showCursorEscape = '\u{1B}[?25h';
 const hideCursorEscape = '\u{1B}[?25l';
 

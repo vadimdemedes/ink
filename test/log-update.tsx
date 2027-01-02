@@ -1275,3 +1275,24 @@ test('standard rendering - writes the cursor shape ahead of a cursor-only update
 	t.assert.strictEqual(writes[0], '\u{1B}[2 q');
 	t.assert.ok(writes[1]!.includes(ansiEscapes.cursorTo(2)));
 });
+
+test('fractional and non-finite cursor positions emit whole-cell escape sequences', (t: TestContext) => {
+	for (const isIncremental of [false, true]) {
+		const stdout = createStdout();
+		const render = logUpdate.create(stdout, {
+			showCursor: true,
+			incremental: isIncremental,
+		});
+
+		render.setCursorPosition({x: 1.5, y: 0.5});
+		render('a\nb\nc');
+		const write = (stdout.write as any).firstCall.args[0] as string;
+		t.assert.ok(
+			write.endsWith(
+				ansiEscapes.cursorUp(2) + ansiEscapes.cursorTo(1) + '\u{1B}[?25h',
+			),
+			`incremental=${isIncremental}: ${JSON.stringify(write)}`,
+		);
+		t.assert.deepStrictEqual(render.getCursorPosition(), {x: 1, y: 0});
+	}
+});

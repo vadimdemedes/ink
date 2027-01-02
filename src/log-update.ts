@@ -13,6 +13,7 @@ import {
 	buildReturnToBottom,
 	buildEraseFrame,
 	hideCursorEscape,
+	normalizeCursorPosition,
 } from './cursor-helpers.js';
 
 export type {CursorPosition, CursorShape} from './cursor-helpers.js';
@@ -212,7 +213,7 @@ const createStandard = (
 	};
 
 	render.setCursorPosition = (position: CursorPosition | undefined) => {
-		cursorPosition = position;
+		cursorPosition = normalizeCursorPosition(position);
 		isCursorDirty = true;
 	};
 
@@ -490,7 +491,7 @@ const createIncremental = (
 	};
 
 	render.setCursorPosition = (position: CursorPosition | undefined) => {
-		cursorPosition = position;
+		cursorPosition = normalizeCursorPosition(position);
 		isCursorDirty = true;
 	};
 
